@@ -67,7 +67,7 @@ def drive(pipeline, entity_id: str, company: dict, on_progress=None, stores=None
 
     from src.application.pipeline_runs import RUNS
 
-    run_ = RUNS.open(pipeline, company, on_progress=on_progress, stores=stores)
+    run_ = RUNS.open(pipeline, company, on_progress=on_progress, stores=stores, entity_id=entity_id)
     clock = time.perf_counter()
     try:
         try:
@@ -86,7 +86,9 @@ def drive(pipeline, entity_id: str, company: dict, on_progress=None, stores=None
         if run_.missing_steps():
             raise RuntimeError("credit-pipeline agent finished without running: " + ", ".join(run_.missing_steps()))
         log.info("[PIPELINE] %s: %d steps via the credit-pipeline agent in %.1fs", entity_id,
-                 len(run_.finished), time.perf_counter() - clock)
+                 len(run_.finished) + len(run_.case_done), time.perf_counter() - clock)
+        if run_.case is not None:                # the case analysis ran as agent steps too
+            run_.context["_case"] = run_.case
         return run_.context
     finally:
         pipeline.pipeline_log = run_.log()
@@ -96,8 +98,9 @@ def drive(pipeline, entity_id: str, company: dict, on_progress=None, stores=None
 _CREDENTIALS = None
 
 
-def _target() -> tuple[str, dict]:
-    """The agent's base URL and auth headers.
+def _target(resource_env: str = "PIPELINE_AGENT_RESOURCE", url_env: str = "PIPELINE_AGENT_URL") -> tuple[str, dict]:
+    """An agent's base URL and auth headers (the pipeline agent by default; the copilot passes its own
+    settings' names).
 
     Agent Runtime serves the container's own HTTP routes under an ``/api`` passthrough
     (``https://{location}-aiplatform.googleapis.com/reasoningEngines/v1/{resource}/api/...``), called with
@@ -105,11 +108,11 @@ def _target() -> tuple[str, dict]:
     (local or Cloud Run) is called at PIPELINE_AGENT_URL without them.
     """
     global _CREDENTIALS
-    resource = (os.getenv("PIPELINE_AGENT_RESOURCE") or "").strip().strip("/")
+    resource = (os.getenv(resource_env) or "").strip().strip("/")
     if resource:
         parts = resource.split("/")
         if len(parts) < 6 or parts[0] != "projects" or parts[2] != "locations":
-            raise ValueError(f"PIPELINE_AGENT_RESOURCE is not projects/…/locations/…/reasoningEngines/…: {resource}")
+            raise ValueError(f"{resource_env} is not projects/…/locations/…/reasoningEngines/…: {resource}")
         if _CREDENTIALS is None:
             import google.auth
             _CREDENTIALS, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
@@ -118,9 +121,9 @@ def _target() -> tuple[str, dict]:
             _CREDENTIALS.refresh(google.auth.transport.requests.Request())
         url = f"https://{parts[3]}-aiplatform.googleapis.com/reasoningEngines/v1/{resource}/api"
         return url, {"Authorization": f"Bearer {_CREDENTIALS.token}"}
-    url = (os.getenv("PIPELINE_AGENT_URL") or "").rstrip("/")
+    url = (os.getenv(url_env) or "").rstrip("/")
     if not url:
-        raise ValueError("Neither PIPELINE_AGENT_RESOURCE nor PIPELINE_AGENT_URL is set")
+        raise ValueError(f"Neither {resource_env} nor {url_env} is set")
     return url, {}
 
 

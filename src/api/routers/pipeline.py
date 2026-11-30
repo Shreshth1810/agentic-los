@@ -12,6 +12,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Header, HTTPException
 
+from src.application.case_service import CASE_STEPS
 from src.application.pipeline_runs import RUNS, RunNotFound
 
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline (internal)"])
@@ -35,7 +36,10 @@ def run_info(run_id: str, x_pipeline_token: Optional[str] = Header(None)):
         raise HTTPException(status_code=404, detail=f"Pipeline run {run_id} not found") from None
     return {"run_id": run_id, "failure": run.failure, "finished": sorted(run.finished),
             "steps": [{"name": a.name, "requires": list(a.requires), "waits_for": list(a.waits_for),
-                       "critical": a.critical} for a in run.pipeline.agents]}
+                       "critical": a.critical} for a in run.pipeline.agents]
+            # the case analysis after the pipeline: its first steps need the finished pipeline (narrative)
+            + [{"name": name, "requires": list(needs) or [run.pipeline.agents[-1].name], "waits_for": [],
+                "critical": True} for name, _, _, needs in CASE_STEPS]}
 
 
 @router.post("/runs/{run_id}/steps/{step}")

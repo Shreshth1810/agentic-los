@@ -18,9 +18,10 @@ from collections.abc import AsyncIterator
 
 from a2a.server.tasks import InMemoryTaskStore
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.runners import Runner
+from pydantic import BaseModel
 
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
@@ -77,6 +78,36 @@ app.description = "API for interacting with the Agent credit-pipeline"
 # Proxy routes so the Google Cloud console playground (reasoning_engine SDK) can
 # talk to this agent alongside the native adk_api routes.
 attach_reasoning_engine_routes(app)
+
+
+# The pipeline's writer (app/writer.py): the LOS's notes reader and CAM narrative send their model work here
+# during a run this agent drives. On Agent Runtime the LOS reaches it through the /api passthrough, with IAM.
+class WriteRequest(BaseModel):
+    task: str
+    prompt: str
+    system_prompt: str = ""
+    temperature: float = 0.1
+    max_tokens: int = 1500
+
+
+@app.get("/writer/info")
+async def writer_info() -> dict:
+    from app.writer import info
+
+    return info()
+
+
+@app.post("/writer/generate")
+async def writer_generate(req: WriteRequest) -> dict:
+    from app.writer import write
+
+    try:
+        text = await write(
+            req.task, req.prompt, req.system_prompt, req.temperature, req.max_tokens
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    return {"text": text}
 
 
 # Main execution

@@ -7,6 +7,7 @@ and the agent's own server (its own .venv) as a subprocess. Skipped when credit-
 
 import copy
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -83,19 +84,33 @@ def _pipeline():
     return SuperAgent(llm_provider=create_llm_provider(config.get_active_llm_provider()))
 
 
+def _comparable(case: dict) -> str:
+    """A case without what differs between any two runs: its id, its time and the pipeline log."""
+    import json
+
+    c = {k: v for k, v in case.items() if k not in ("run_id", "pipeline_log")}
+    text = json.dumps(c, sort_keys=True, default=str)
+    text = text.replace(case["run_id"], "RUN_ID").replace(case["run_at"], "RUN_AT")
+    text = text.replace(case["run_at"][:10], "RUN_DATE")
+    return re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?", "TIME", text)
+
+
 def test_agent_run_matches_the_builtin_pipeline_and_is_not_slower(servers):
     from src.application import pipeline_agent
+    from src.application.case_service import build_case_result
     from src.data.company_catalog import seed_company_store
     from tests.characterization.snapshot import summarize_pipeline
 
     store = seed_company_store()
     t_builtin = t_agent = 0.0
-    for entity_id in sorted(store):
+    only = int(os.getenv("PIPELINE_E2E_BORROWERS") or 0)    # a quick look: the first N borrowers
+    for entity_id in sorted(store)[:only or None]:
         # warm the document and notes caches first, so neither timed run gets them for free
         _pipeline().execute_pipeline(copy.deepcopy(store[entity_id]), stores={"extraction": {}, "etb": {}})
         builtin = _pipeline()
         t = time.perf_counter()
-        ctx_b = builtin.execute_pipeline(copy.deepcopy(store[entity_id]), stores={"extraction": {}, "etb": {}})
+        company_b = copy.deepcopy(store[entity_id])           # as CaseService.run: the record the pipeline ran on
+        ctx_b = builtin.execute_pipeline(company_b, stores={"extraction": {}, "etb": {}})
         t_builtin += time.perf_counter() - t
 
         agent = _pipeline()
@@ -103,10 +118,19 @@ def test_agent_run_matches_the_builtin_pipeline_and_is_not_slower(servers):
         ctx_a = pipeline_agent.drive(agent, entity_id, copy.deepcopy(store[entity_id]),
                                      stores={"extraction": {}, "etb": {}})
         t_agent += time.perf_counter() - t
+        print(f"{entity_id}: built-in {t_builtin:.1f}s, agent {t_agent:.1f}s so far", flush=True)
         assert ctx_a is not None, "the agent was not reached (fell back to the built-in pipeline)"
 
+        case_a = ctx_a.pop("_case", None)
+        assert case_a is not None, "the agent did not run the case analysis steps"
         a, b = summarize_pipeline(ctx_a, agent.pipeline_log), summarize_pipeline(ctx_b, builtin.pipeline_log)
         assert a == b, entity_id
+        # the case the agent's steps built is the case the built-in path builds
+        case_b = build_case_result(entity_id, company_b, ctx_b, builtin.pipeline_log)
+        ca, cb = _comparable(case_a), _comparable(case_b)
+        if ca != cb:
+            i = next(i for i, (x, y) in enumerate(zip(ca, cb)) if x != y)
+            pytest.fail(f"{entity_id}: cases differ at {i}: agent {ca[i - 300:i + 200]!r} built-in {cb[i - 300:i + 200]!r}")
         assert [e["agent_name"] for e in agent.pipeline_log] == [e["agent_name"] for e in builtin.pipeline_log]
 
     print(f"\n{len(store)} borrowers: built-in {t_builtin:.1f}s, agent {t_agent:.1f}s "
@@ -135,3 +159,58 @@ def test_the_pipeline_api_needs_the_token(servers):
     assert c.post("/api/pipeline/runs/x/steps/policy").status_code == 401
     assert c.post("/api/pipeline/runs/x/steps/policy", headers={"X-Pipeline-Token": "wrong"}).status_code == 401
     assert c.post("/api/pipeline/runs/x/steps/policy", headers={"X-Pipeline-Token": TOKEN}).status_code == 404
+
+
+class _Direct:
+    """The LOS's own model provider, as the writer's fallback (records what it was asked)."""
+
+    name, model = "vertex_ai_gemini", "gemini-3.8-flash"
+
+    def __init__(self):
+        self.calls = 0
+
+    def generate(self, prompt, system_prompt="", temperature=0.1, max_tokens=1500, **kw):
+        self.calls += 1
+        return "## Direct\n\nWritten by the LOS's own model."
+
+    def test_connection(self):
+        return {"status": "ok"}
+
+
+_SECTION = ("## Section: Liquidity\n\n### Instructions:\nSummarise liquidity.\n\n### Data (use ONLY this data):\n"
+            '```json\n{"current_ratio_fy2025":"1.42x"}\n```\n\nStart with the heading: ## Liquidity')
+
+
+def test_the_model_work_goes_to_the_agent_writer_with_its_skill(servers):
+    """A real Gemini call through the agent's writer (one request)."""
+    from src.application.agent_writer import AgentWriter
+
+    direct = _Direct()
+    w = AgentWriter(direct, "cam-writing")
+    assert w.test_connection()["status"] == "ok"
+    assert w.model.startswith("gemini-3.8-flash+cam-writing@")     # checkpoints keyed by the skill's version
+    text = w.generate(prompt=_SECTION, system_prompt="You are a credit analyst.", temperature=0.1, max_tokens=800)
+    assert "1.42x" in text and direct.calls == 0
+
+
+def test_the_los_model_writes_when_the_agent_writer_is_down(servers, monkeypatch):
+    from src.application.agent_writer import AgentWriter
+
+    monkeypatch.setenv("PIPELINE_AGENT_URL", f"http://127.0.0.1:{_free_port()}")    # nothing listens
+    direct = _Direct()
+    w = AgentWriter(direct, "cam-writing")
+    assert w.generate(prompt=_SECTION).startswith("## Direct") and direct.calls == 1
+
+
+def test_only_real_models_get_the_agent_writer():
+    from src.application import agent_writer
+
+    pipeline = _pipeline()                                   # the tests' mock model: left as it is
+    agent_writer.attach(pipeline)
+    assert not any(isinstance(getattr(a, "llm", None), agent_writer.AgentWriter) for a in pipeline.agents)
+    for a in pipeline.agents:
+        if a.name in agent_writer.TASKS:
+            a.llm = _Direct()
+    agent_writer.attach(pipeline)
+    wrapped = {a.name: a.llm.task for a in pipeline.agents if isinstance(getattr(a, "llm", None), agent_writer.AgentWriter)}
+    assert wrapped == {"notes_reader": "notes-reading", "narrative": "cam-writing"}

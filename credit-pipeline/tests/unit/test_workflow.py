@@ -92,9 +92,11 @@ def test_independent_steps_run_side_by_side(monkeypatch):
     assert overlap("data_ingestion", "pep_screening")
     assert overlap("financial_analysis", "validation")
     assert overlap("financial_analysis", "notes_reader")
-    # critical path: ingestion → financial → benchmark → policy → narrative = 5 steps,
-    # not 8 one after another
-    assert elapsed < 6.5 * STEP_SECONDS
+    assert overlap("observations", "stress_test")
+    assert overlap("investigation", "repayment")
+    # critical path: ingestion → financial → benchmark → policy → narrative → observations →
+    # investigation → challenge → reassessment → final_cam = 10 steps, not 15 one after another
+    assert elapsed < 12.5 * STEP_SECONDS
 
 
 def test_a_critical_failure_stops_the_run(monkeypatch):

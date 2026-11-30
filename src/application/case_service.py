@@ -23,6 +23,11 @@ ProgressCallback = Callable[[dict], None]
 
 def build_case_result(entity_id: str, company_data: dict, context: dict, pipeline_log: list) -> dict:
     """Flatten a pipeline context into the case record stored and served by the API."""
+    return derive_case(build_case_base(entity_id, company_data, context, pipeline_log), company_data)
+
+
+def build_case_base(entity_id: str, company_data: dict, context: dict, pipeline_log: list) -> dict:
+    """The case record from a pipeline context, before the after-pipeline analysis (CASE_STEPS)."""
     results = context.get("results", {})
     narrative = results.get("narrative", {})
     policy = results.get("policy", {})
@@ -59,29 +64,71 @@ def build_case_result(entity_id: str, company_data: dict, context: dict, pipelin
         "tier1_decisions": to_jsonable(policy.get("tier1_decisions", [])),
         "exceptions": to_jsonable(validation.get("exceptions", [])),
     }
+    return case
+
+
+def _observations(case: dict, company_data: dict):
     # Credit observations are derived from this run's fact pack after the pipeline;
     # they never affect the recommendation or the CAM.
     from src.application.observation_service import observations_for_fact_pack
-    case["observations"] = observations_for_fact_pack(case["fact_pack"], entity_id, case["run_at"])
+    return observations_for_fact_pack(case["fact_pack"], case["entity_id"], case["run_at"])
+
+
+def _investigations(case: dict, company_data: dict):
     # The Investigation Agent opens follow-up tasks for those observations.
     from src.application.investigation_service import investigations_for_observations
-    case["investigations"] = investigations_for_observations(case["observations"], entity_id, case["run_at"])
+    return investigations_for_observations(case["observations"], case["entity_id"], case["run_at"])
+
+
+def _challenges(case: dict, company_data: dict):
     # The Credit Challenge Agent questions the proposal against those findings (no decision is made).
     from src.application.challenge_service import challenges_for_case
-    case["challenges"] = challenges_for_case(case["fact_pack"], case["observations"], case["investigations"],
-                                             entity_id, case["run_at"])
+    return challenges_for_case(case["fact_pack"], case["observations"], case["investigations"],
+                               case["entity_id"], case["run_at"])
+
+
+def _repayment(case: dict, company_data: dict):
     # Cash flow & repayment assessment from the same fact pack (the CAM is not changed).
     from src.application.repayment_service import repayment_for_case
-    case["repayment_analysis"] = repayment_for_case(case["fact_pack"], case["observations"], entity_id, case["run_at"])
+    return repayment_for_case(case["fact_pack"], case["observations"], case["entity_id"], case["run_at"])
+
+
+def _stress(case: dict, company_data: dict):
     # Stress test of the latest audited statement (no recommendation, not in the CAM).
     from src.application.stress_test_service import stress_for_case
-    case["stress_test"] = stress_for_case(company_data, case["fact_pack"], entity_id, case["run_at"])
+    return stress_for_case(company_data, case["fact_pack"], case["entity_id"], case["run_at"])
+
+
+def _reassessment(case: dict, company_data: dict):
     # The reassessment reconsiders the proposal in the light of all of the above.
     from src.application.reassessment_service import reassessment_for_case
-    case["reassessment"] = reassessment_for_case(case)
+    return reassessment_for_case(case)
+
+
+def _final_cam(case: dict, company_data: dict):
     # M7: the 12-section banker CAM composed from all of the above (the 21-section CAM stays the analyst view).
     from src.application.final_cam_service import final_cam_for_case
-    case["final_cam"] = final_cam_for_case(case)
+    return final_cam_for_case(case)
+
+
+# The case analysis after the pipeline, as steps: (step, case key, function, steps it needs). Run in this order
+# they give the case the built-in path has always built; the ADK credit-pipeline agent runs them as workflow
+# nodes (independent ones side by side) through src/application/pipeline_runs.py.
+CASE_STEPS: list[tuple[str, str, Callable, list[str]]] = [
+    ("observations", "observations", _observations, []),
+    ("investigation", "investigations", _investigations, ["observations"]),
+    ("challenge", "challenges", _challenges, ["observations", "investigation"]),
+    ("repayment", "repayment_analysis", _repayment, ["observations"]),
+    ("stress_test", "stress_test", _stress, []),
+    ("reassessment", "reassessment", _reassessment, ["investigation", "challenge", "repayment", "stress_test"]),
+    ("final_cam", "final_cam", _final_cam, ["reassessment"]),
+]
+
+
+def derive_case(case: dict, company_data: dict) -> dict:
+    """Add the after-pipeline analysis to a case built from a pipeline context (all CASE_STEPS, in order)."""
+    for _, key, fn, _ in CASE_STEPS:
+        case[key] = fn(case, company_data)
     return case
 
 
@@ -310,7 +357,12 @@ class CaseService:
                 context = pipeline.execute_pipeline(company, on_progress=on_progress,
                                                     stores=self.state.pipeline_stores())
             # Text repair happens once, here and on load, not on every read.
-            case = repair_mojibake(build_case_result(entity_id, company, context, pipeline.pipeline_log))
+            built = context.pop("_case", None)     # the credit-pipeline agent also ran the case analysis
+            if built is not None:
+                built["pipeline_log"] = pipeline.pipeline_log
+            else:
+                built = build_case_result(entity_id, company, context, pipeline.pipeline_log)
+            case = repair_mojibake(built)
             self.state.cases[entity_id] = case
             self.persistence.save_case_run(case)
         except Exception as e:
