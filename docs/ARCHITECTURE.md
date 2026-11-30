@@ -108,6 +108,41 @@ The coordinator replaces today's pipeline runner (`src/agents/pipeline.py`). The
 Migration is one sub-agent at a time, behind the current interfaces, each checked against the existing CAM
 snapshot tests and its own eval cases before it replaces the old code.
 
+**Every agent moves to ADK (decided 2026-11-30).** All the agents in `src/agents/` and `src/flow/` run under
+ADK on Agent Runtime, in one of two forms:
+
+| Form | For | Agents |
+|---|---|---|
+| **LLM agent** (`LlmAgent` with Gemini, skills, the grounding plugin, its own eval set) | work that needs judgement or writing | notes reader, CAM writing (narrative), investigation, challenge, 360° view summary, market research (later) |
+| **Code node** (a function node in the ADK graph workflow; same code, no model call) | arithmetic, rules and routing that must give the same answer every time | ingestion, financial analysis, validation, benchmark, screening and policy, reassessment, pricing |
+
+Calculations stay deterministic. An LLM is never asked to compute a ratio or apply a policy threshold; it
+reads the computed figures and reasons or writes about them. Both forms get ADK's tracing, sessions, Agent
+Registry entry and agents-cli lint, test and eval.
+
+Where the data lives does not change: the agents read and write case data only through the LOS API (section 2),
+so moving an agent never moves the database.
+
+### 3.4 Skills (Agent Skills standard)
+
+The agents load bank know-how as **skills**, in the open Agent Skills format (agentskills.io): one folder per
+skill with a `SKILL.md` and optional `references/`, `assets/` and `scripts/`. ADK loads them with
+`SkillToolset` from a folder or a Cloud Storage bucket.
+
+An agent starts with only each skill's name and description, and reads the full text when a task needs it.
+Adding skills therefore keeps prompts short and does not slow the agents down.
+
+| Skill | Used by | Holds |
+|---|---|---|
+| `credit-policy` | copilot, investigation, challenge | the bank's policy notes and RBI norms, in plain words, with where each applies |
+| `cam-writing` | CAM writing | section guidance, house style, the bank's CAM template (`assets/`) |
+| `sector-<name>` (infrastructure, NBFC, MSME, …) | CAM writing, challenge | what to look at for that sector, typical risks and benchmarks |
+| `pricing-deviations` | copilot, pricing | how to explain a rate and when a quote needs a deviation |
+| `los-how-to` | copilot | how the LOS works for each role (stages, what each button does) |
+
+A bank pack (section 4.1) includes a skills bucket. A new bank's rules mean new or edited skill folders, not
+code changes.
+
 **Optional, later:** a market-research sub-agent (pattern from Google's Financial Advisor sample, Google Search
 grounding with citations) for the CAM's industry outlook, alongside the news screening.
 
@@ -225,7 +260,7 @@ the next starts.
 
 | # | Step | Done when |
 |---|---|---|
-| 1 | **Credit pipeline agent**: coordinator plus sub-agents, migrated one at a time (section 3.2) | A CAM generated through the ADK pipeline matches today's CAM checks and snapshot tests. **Slice 1 built 2026-11-30** (`credit-pipeline/`): identical output, equal speed; reasoning steps move next |
+| 1 | **Credit pipeline agent**: coordinator plus sub-agents, migrated one at a time (section 3.2) | A CAM generated through the ADK pipeline matches today's CAM checks and snapshot tests. **Slice 1 built 2026-11-30** (`credit-pipeline/`): identical output, equal speed. Next, every agent moves to ADK (section 3.2), in this order: notes reader, CAM writing, investigation and challenge, then the code nodes into the agent package; skills (section 3.4) arrive with the first LLM agents |
 | 2 | **Deploy the copilot** to Agent Runtime and **publish** it to Gemini Enterprise (each with approval) | A user picks a persona and works a case from Gemini Enterprise |
 | 3 | **Copilot in the LOS panel**: the panel relays to the ADK agent (`COPILOT_BACKEND=adk`), falls back to the built-in copilot | The same copilot answers in the panel and in `agents-cli run`; actions confirm in the panel |
 | 4 | **Simple risk-based pricing** (section 4.4) | Pricing is proposed from the rating; a below-card quote raises a deviation |
@@ -251,3 +286,5 @@ suite before each deploy.
 | 2026-11-30 | Simple risk-based pricing (rate card plus deviation) is in the MVP; RAROC later |
 | 2026-11-30 | Copilot actions confirm in two turns, enforced in code (works in any chat client) |
 | 2026-11-30 | Looker on the BigQuery credit mart is an optional MVP item: Looker Studio first, full Looker when a client needs it |
+| 2026-11-30 | Every agent moves to ADK: judgement and writing as LLM agents, calculations and rules as code nodes in the ADK workflow (never computed by an LLM) |
+| 2026-11-30 | Bank know-how ships as Agent Skills (agentskills.io format), loaded by ADK from a skills bucket in the bank pack |
