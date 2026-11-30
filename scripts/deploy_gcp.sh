@@ -104,6 +104,13 @@ if [[ -n "${PIPELINE_AGENT_RESOURCE:-}" ]]; then
   SECRET_LIST="${SECRET_LIST:+${SECRET_LIST},}PIPELINE_SERVICE_TOKEN=pipeline-service-token:latest"
   echo "CAM pipeline: ADK agent ${PIPELINE_AGENT_RESOURCE}"
 fi
+# The chat panel's questions answered by the ADK Credit Copilot on Agent Runtime (MVP step 3); the LOS's own
+# copilot answers when the agent cannot be reached.
+#   COPILOT_AGENT_RESOURCE=projects/<n>/locations/asia-south1/reasoningEngines/<id> bash scripts/deploy_gcp.sh
+if [[ -n "${COPILOT_AGENT_RESOURCE:-}" ]]; then
+  PIPELINE_ENV="${PIPELINE_ENV},COPILOT_BACKEND=adk,COPILOT_AGENT_RESOURCE=${COPILOT_AGENT_RESOURCE}"
+  echo "Chat panel: ADK Credit Copilot ${COPILOT_AGENT_RESOURCE}"
+fi
 SECRETS=()
 if [[ -n "$SECRET_LIST" ]]; then
   SECRETS=(--set-secrets "$SECRET_LIST")

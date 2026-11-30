@@ -214,3 +214,23 @@ Off by default. Set these in the LOS's environment (`.env.local` on a laptop):
 And in `credit-pipeline/.env`: `LOS_BASE_URL` (the LOS, e.g. `http://localhost:8765`) and the same
 `PIPELINE_SERVICE_TOKEN`. Start the agent with `cd credit-pipeline && uv run uvicorn app.fast_api_app:app
 --port 8501`. If the agent cannot be reached, the LOS runs the built-in pipeline and notes it in the log.
+
+On Google Cloud, set `PIPELINE_AGENT_RESOURCE` (the agent's Agent Runtime resource name) instead of
+`PIPELINE_AGENT_URL`; `scripts/deploy_gcp.sh` does this when you pass it.
+
+### Answer the chat panel with the ADK Credit Copilot
+
+The Credit Copilot agent (`credit-copilot/`) is the same assistant people use in Gemini Enterprise. With it
+switched on, questions typed in a proposal's chat panel go to the agent. The agent works as the signed-in
+officer, on the proposal on screen, without asking who the user is. The panel's guided steps (the questions the
+LOS asks, edits, confirmations) stay with the LOS. If the agent cannot be reached, the LOS's own copilot answers.
+
+| Setting | Value |
+|---|---|
+| `COPILOT_BACKEND` | `builtin` (default) or `adk` |
+| `COPILOT_AGENT_URL` | Where the agent's server runs, e.g. `http://localhost:8502` (on a laptop) |
+| `COPILOT_AGENT_RESOURCE` | On Google Cloud: the agent's Agent Runtime resource name, `projects/…/locations/…/reasoningEngines/…` |
+
+Start the agent on a laptop with `cd credit-copilot && uv run uvicorn app.fast_api_app:app --port 8502`
+(`LOS_BASE_URL` in its `.env` points at the LOS). On Google Cloud, pass `COPILOT_AGENT_RESOURCE` to
+`scripts/deploy_gcp.sh`.

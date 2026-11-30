@@ -2354,8 +2354,11 @@ class FlowService:
             except (InvalidRequestError, ForbiddenError, ConflictError, NotFoundError) as e:
                 self._say(case, str(e), kind="warn")
             then = case.pop("_then", None)
+            question = case.pop("_agent_question", None)
             self._save(case)
-        if then == "rerun":
+        if then == "agent":
+            self._answer_by_agent(case_id, session, question)
+        elif then == "rerun":
             self.generate_cam(case_id, session)
         elif then == "submit":
             try:
@@ -2524,9 +2527,15 @@ class FlowService:
             case = self._require(case_id)
             return cp.clean(self._asked_record(case, session))
 
-    def _answer(self, case: dict, session: dict, question: str) -> None:
+    def _answer(self, case: dict, session: dict, question: str, builtin: bool = False) -> None:
+        from src.application import copilot_agent
         from src.flow import copilot as cp
 
+        if copilot_agent.backend() == "adk" and not builtin:
+            # answered by the Credit Copilot agent once the case lock is released (chat): the agent reads the
+            # case back through the LOS API, and an answer takes seconds the lock must not be held for
+            case["_then"], case["_agent_question"] = "agent", question
+            return
         llm = None
         if self.llm_factory:
             try:
@@ -2541,6 +2550,26 @@ class FlowService:
         msg = self._say(case, text, kind="answer", stage=self.stage_of_role(session["user"]["role"]))
         msg["provenance"] = out.get("mode")
         self._log(case, "chat_question", session, question=question[:300], answered_by=out.get("mode"))
+
+    def _answer_by_agent(self, case_id: str, session: dict, question: str) -> None:
+        """The Credit Copilot agent's answer to a panel question (COPILOT_BACKEND=adk); the LOS's own copilot
+        answers when the agent cannot."""
+        from src.application import copilot_agent
+
+        try:
+            text = copilot_agent.ask(session, case_id, question)
+        except copilot_agent.AgentUnavailable as e:
+            log.warning("[COPILOT] %s; the built-in copilot answers instead", e)
+            text = None
+        with self._lock:
+            case = self._require(case_id)
+            if text is None:
+                self._answer(case, session, question, builtin=True)
+            else:
+                msg = self._say(case, text, kind="answer", stage=self.stage_of_role(session["user"]["role"]))
+                msg["provenance"] = "agent"
+                self._log(case, "chat_question", session, question=question[:300], answered_by="agent")
+            self._save(case)
 
     def _asked_record(self, case: dict, session: dict) -> dict:
         rec = self._record(case)

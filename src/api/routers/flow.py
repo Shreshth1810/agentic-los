@@ -259,8 +259,9 @@ async def decide_change(case_id: str, change_id: str, body: Decision, x_flow_ses
 
 
 @router.post("/cases/{case_id}/chat")
-async def chat(case_id: str, body: Message, x_flow_session: Optional[str] = Header(None),
-               svc: ServiceContainer = Depends(get_container)):
+# sync: runs in the thread pool, so the Credit Copilot agent's calls back to the LOS are served meanwhile
+def chat(case_id: str, body: Message, x_flow_session: Optional[str] = Header(None),
+         svc: ServiceContainer = Depends(get_container)):
     s = _s(svc, x_flow_session)
     svc.flow.chat(case_id, s, body.message)
     return svc.flow.view(case_id, s)

@@ -743,9 +743,13 @@ function flowApp() {
       });
     },
     md(t) {
-      // Copilot text: escaped, with **bold** for the names of buttons and sections
+      // Copilot text: escaped, with **bold** for the names of buttons and sections; the Credit Copilot agent's
+      // headings, bullets and `codes` shown plainly (bold heading, a bullet, the code as text)
       const esc = String(t || '').replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
-      return esc.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+      return esc.replace(/^#{1,6}\s+(.+)$/gm, '<b>$1</b>')
+        .replace(/^(\s*)[*-]\s+/gm, '$1• ')
+        .replace(/`([^`\n]+)`/g, '$1')
+        .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
     },
 
     // ── Credit Copilot ─────────────────────────────────────────────────────
