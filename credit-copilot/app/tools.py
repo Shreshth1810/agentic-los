@@ -38,7 +38,15 @@ _NO_PERSONA = (
 def _error(e: Exception) -> dict:
     if isinstance(e, LosError) and e.message == "No persona chosen yet":
         return {"status": "error", "message": _NO_PERSONA}
-    return {"status": "error", "message": getattr(e, "message", None) or str(e)}
+    if isinstance(e, TimeoutError):  # asyncio timeouts carry no message
+        return {
+            "status": "error",
+            "message": "The LOS did not answer in time (it may be starting up); try again in a minute.",
+        }
+    return {
+        "status": "error",
+        "message": getattr(e, "message", None) or str(e) or type(e).__name__,
+    }
 
 
 def _points(view: dict) -> list[dict]:

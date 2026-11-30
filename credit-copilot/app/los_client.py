@@ -29,7 +29,7 @@ import aiohttp
 
 TOKEN_KEY = "los_token"
 PERSONA_KEY = "los_persona"
-_TIMEOUT = aiohttp.ClientTimeout(total=float(os.getenv("LOS_TIMEOUT_SECONDS", "60")))
+_TIMEOUT = aiohttp.ClientTimeout(total=float(os.getenv("LOS_TIMEOUT_SECONDS", "150")))
 
 
 def base_url() -> str:
