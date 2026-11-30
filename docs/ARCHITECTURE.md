@@ -165,6 +165,26 @@ bank's own user groups to LOS roles through standard OpenID Connect, enabled per
   policy deviations today.
 - RAROC (return against capital at risk) comes later.
 
+### 4.5 Oversight and analytics: Looker on the credit mart (optional, MVP)
+
+The LOS already refreshes a credit data mart in BigQuery every minute (proposals, data points, checks,
+challenges, deviations, events, and the knowledge graph's nodes and edges; `src/core/mart.py`). Looker puts it
+in front of management and risk without new LOS screens:
+
+| Audience | Views |
+|---|---|
+| Credit heads, management | Pipeline by stage, turnaround and SLA breaches by role, approval / decline / referral rates, amounts sanctioned |
+| Risk | Deviations by type and authority, failed hard rules, early-warning flags, sector and group exposure (graph) |
+| Agentic business case | Fields filled by agents vs people, time saved per CAM, overrides of agent values, AI usage by step |
+| Data quality | Sources demo / live / missing; conflicting figures between sources |
+
+- **MVP:** a few BigQuery views over the mart plus one **Looker Studio** report (free, direct BigQuery
+  connection), linked from the LOS reports page.
+- **Client:** **Looker** (semantic model, governance, embedding) when the bank has or wants it; the bank's MIS
+  team can build its own views on the mart without touching LOS code.
+- **Later:** Looker's Gemini conversational analytics for portfolio questions in plain words, alongside the
+  copilot's per-case answers (subject to the project's licences).
+
 ---
 
 ## 5. Built in, switched off until a client needs it
@@ -211,6 +231,7 @@ the next starts.
 | 4 | **Simple risk-based pricing** (section 4.4) | Pricing is proposed from the rating; a below-card quote raises a deviation |
 | 5 | **Switch seams**: connector modes (demo / live / off) for every source, SSO adapter off, bank-system connectors off | Each can be flipped in config; nothing breaks when it is off |
 | 6 | **Configurable CAM template** | A bank can reorder or rename CAM sections in config |
+| 7 | **Looker dashboards (optional)**: BigQuery views over the credit mart and a Looker Studio report linked from the LOS reports page (section 4.5) | Pipeline, turnaround, deviations, exposure and agent-vs-person fill rates visible in Looker Studio, refreshed from the live mart |
 
 Throughout: lint, unit tests and eval for agents (agents-cli); targeted LOS tests for each change; the full test
 suite before each deploy.
@@ -229,3 +250,4 @@ suite before each deploy.
 | 2026-11-30 | Managed case store and step guard on a workflow database wait until we scale |
 | 2026-11-30 | Simple risk-based pricing (rate card plus deviation) is in the MVP; RAROC later |
 | 2026-11-30 | Copilot actions confirm in two turns, enforced in code (works in any chat client) |
+| 2026-11-30 | Looker on the BigQuery credit mart is an optional MVP item: Looker Studio first, full Looker when a client needs it |
