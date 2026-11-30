@@ -87,11 +87,26 @@ if [[ "${RESET_DATA:-}" == "1" ]]; then
   gcloud storage rm -r "gs://${STATE_BUCKET}/state/" --quiet 2>/dev/null || true
 fi
 
-SECRETS=()
+SECRET_LIST=""
 if gcloud secrets describe nvidia-nim-api-key >/dev/null 2>&1; then
-  SECRETS=(--set-secrets "NVIDIA_NIM_API_KEY=nvidia-nim-api-key:latest")
+  SECRET_LIST="NVIDIA_NIM_API_KEY=nvidia-nim-api-key:latest"
 else
   echo "Secret 'nvidia-nim-api-key' not found: deploying without the NVIDIA key."
+fi
+
+# CAM pipeline through the ADK credit-pipeline agent on Agent Runtime (docs/ARCHITECTURE.md, MVP step 1).
+# Pass its resource name to switch it on; without it the LOS runs the built-in pipeline, as before. The LOS
+# falls back to the built-in pipeline whenever the agent cannot be reached.
+#   PIPELINE_AGENT_RESOURCE=projects/<n>/locations/asia-south1/reasoningEngines/<id> bash scripts/deploy_gcp.sh
+PIPELINE_ENV=""
+if [[ -n "${PIPELINE_AGENT_RESOURCE:-}" ]]; then
+  PIPELINE_ENV=",PIPELINE_BACKEND=adk,PIPELINE_AGENT_RESOURCE=${PIPELINE_AGENT_RESOURCE}"
+  SECRET_LIST="${SECRET_LIST:+${SECRET_LIST},}PIPELINE_SERVICE_TOKEN=pipeline-service-token:latest"
+  echo "CAM pipeline: ADK agent ${PIPELINE_AGENT_RESOURCE}"
+fi
+SECRETS=()
+if [[ -n "$SECRET_LIST" ]]; then
+  SECRETS=(--set-secrets "$SECRET_LIST")
 fi
 
 # max-instances 1: SQLite and the in-memory CAM jobs need a single instance.
@@ -112,7 +127,7 @@ gcloud run deploy "$SERVICE" \
   --concurrency 40 --timeout 900 \
   --session-affinity \
   --allow-unauthenticated \
-  --set-env-vars "LLM_ACTIVE_PROVIDER=vertex_ai_gemini,VERTEX_GEMINI_MODEL=${GEMINI_MODEL},GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=${GEMINI_LOCATION},CAM_STATE_BUCKET=${STATE_BUCKET},MART_BQ_DATASET=${PROJECT_ID}.${MART_DATASET},MART_BQ_LOCATION=${REGION}" \
+  --set-env-vars "LLM_ACTIVE_PROVIDER=vertex_ai_gemini,VERTEX_GEMINI_MODEL=${GEMINI_MODEL},GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=${GEMINI_LOCATION},CAM_STATE_BUCKET=${STATE_BUCKET},MART_BQ_DATASET=${PROJECT_ID}.${MART_DATASET},MART_BQ_LOCATION=${REGION}${PIPELINE_ENV}" \
   "${SECRETS[@]}"
 
 URL="$(gcloud run services describe "$SERVICE" --region "$REGION" --format 'value(status.url)')"
