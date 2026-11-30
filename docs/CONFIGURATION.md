@@ -197,3 +197,20 @@ Edit `rules.yaml` → `policy_thresholds`, e.g. `min_dscr: 1.25`. The following 
 In `llm_providers.yaml`, set `active_provider` to one of `vertex_ai_gemini` (default: Gemini, by API key on a laptop or Vertex AI on GCP), `nvidia_nim`, `anthropic`, `openai`,
 `azure_openai`, `ollama` (local) or `mock`. `mock` means no AI: everything falls back to
 deterministic text, and it is what the tests use. Put the provider's key in `.env.local`.
+
+### Run the CAM pipeline through the ADK agent (credit-pipeline)
+
+The CAM pipeline can be orchestrated by the ADK agent in `credit-pipeline/` instead of in-process. The
+output is identical (checked for every seeded borrower by `tests/test_pipeline_agent_e2e.py`); the agent
+only decides the order and runs independent steps side by side, while the LOS still does the engine work.
+Off by default. Set these in the LOS's environment (`.env.local` on a laptop):
+
+| Setting | Meaning |
+|---|---|
+| `PIPELINE_BACKEND` | `builtin` (default) or `adk` |
+| `PIPELINE_AGENT_URL` | Where the agent's server runs, e.g. `http://localhost:8501` |
+| `PIPELINE_SERVICE_TOKEN` | A shared secret; the agent sends it on every step call. Without it the internal pipeline API is off |
+
+And in `credit-pipeline/.env`: `LOS_BASE_URL` (the LOS, e.g. `http://localhost:8765`) and the same
+`PIPELINE_SERVICE_TOKEN`. Start the agent with `cd credit-pipeline && uv run uvicorn app.fast_api_app:app
+--port 8501`. If the agent cannot be reached, the LOS runs the built-in pipeline and notes it in the log.

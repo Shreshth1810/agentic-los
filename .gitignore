@@ -80,3 +80,6 @@ storage/documents/*/exchange/investor_presentation_q2fy2027.pdf
 
 # new-to-bank prospects created while testing (P + name + 4 hex): runtime data, filled from test-documents/
 storage/documents/P????????[0-9A-F][0-9A-F][0-9A-F][0-9A-F]/
+
+# agents-cli skills (installed per machine with `uvx google-agents-cli setup --workspace`)
+skills-lock.json

@@ -162,6 +162,13 @@ async def get_case(case_id: str, x_flow_session: Optional[str] = Header(None),
     return svc.flow.view(case_id, _s(svc, x_flow_session))
 
 
+@router.get("/cases/{case_id}/record")
+async def copilot_record(case_id: str, x_flow_session: Optional[str] = Header(None),
+                         svc: ServiceContainer = Depends(get_container)):
+    """Read-only: the record the Credit Copilot answers from (used by the ADK credit_copilot agent)."""
+    return svc.flow.copilot_record(case_id, _s(svc, x_flow_session))
+
+
 @router.get("/cases/{case_id}/timeline")
 async def timeline(case_id: str, x_flow_session: Optional[str] = Header(None),
                    svc: ServiceContainer = Depends(get_container)):

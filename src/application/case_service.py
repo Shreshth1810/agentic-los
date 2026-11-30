@@ -301,8 +301,14 @@ class CaseService:
                 if analysis_only:          # a bank CAM was ingested: analyse it, write no narrative with the AI
                     company["_analysis_only"] = True
             pipeline = self._pipeline_factory()
-            context = pipeline.execute_pipeline(company, on_progress=on_progress,
-                                                stores=self.state.pipeline_stores())
+            context = None
+            from src.application import pipeline_agent
+            if pipeline_agent.backend() == "adk":
+                context = pipeline_agent.drive(pipeline, entity_id, company, on_progress=on_progress,
+                                               stores=self.state.pipeline_stores())
+            if context is None:          # builtin, or the agent was unreachable before any step ran
+                context = pipeline.execute_pipeline(company, on_progress=on_progress,
+                                                    stores=self.state.pipeline_stores())
             # Text repair happens once, here and on load, not on every read.
             case = repair_mojibake(build_case_result(entity_id, company, context, pipeline.pipeline_log))
             self.state.cases[entity_id] = case

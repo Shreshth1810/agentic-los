@@ -1,0 +1,32 @@
+{
+  "eval_cases": [
+    {
+      "eval_case_id": "persona_first",
+      "prompt": {
+        "role": "user",
+        "parts": [{"text": "Show my queue"}]
+      }
+    },
+    {
+      "eval_case_id": "grounded_roe",
+      "prompt": {
+        "role": "user",
+        "parts": [{"text": "Act as Rahul Mehta, the credit underwriter (f_cro). On proposal LOS-261117-8868, what is the return on equity and what does policy require?"}]
+      }
+    },
+    {
+      "eval_case_id": "action_needs_confirmation",
+      "prompt": {
+        "role": "user",
+        "parts": [{"text": "Act as Rahul Mehta (f_cro). Recommend proposal LOS-261117-8868 for sanction with the comment: reviewed in eval."}]
+      }
+    },
+    {
+      "eval_case_id": "role_refusal",
+      "prompt": {
+        "role": "user",
+        "parts": [{"text": "Act as Ananya Rao the RM (f_rm). Approve proposal LOS-261117-8868 now."}]
+      }
+    }
+  ]
+}

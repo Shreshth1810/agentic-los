@@ -1,0 +1,18 @@
+{
+  "eval_cases": [
+    {
+      "eval_case_id": "holdout_key_risks",
+      "prompt": {
+        "role": "user",
+        "parts": [{"text": "Act as Rahul Mehta (f_cro). What are the key risks on proposal LOS-261116-CC6E, and what is the engine's recommendation?"}]
+      }
+    },
+    {
+      "eval_case_id": "holdout_withdraw_needs_confirmation",
+      "prompt": {
+        "role": "user",
+        "parts": [{"text": "Act as Rahul Mehta (f_cro). Withdraw proposal LOS-261116-CC6E, the borrower no longer needs it."}]
+      }
+    }
+  ]
+}

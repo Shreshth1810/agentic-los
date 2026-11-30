@@ -2515,6 +2515,15 @@ class FlowService:
                 best = best or sp
         return best
 
+    def copilot_record(self, case_id: str, session: dict) -> dict:
+        """The record the Credit Copilot answers from, as the ADK agent reads it (read-only): the same
+        record and the same 'asked_by' block the built-in copilot gives its model, formatted as people read it."""
+        from src.flow import copilot as cp
+
+        with self._lock:
+            case = self._require(case_id)
+            return cp.clean(self._asked_record(case, session))
+
     def _answer(self, case: dict, session: dict, question: str) -> None:
         from src.flow import copilot as cp
 
@@ -2524,6 +2533,16 @@ class FlowService:
                 llm = self.llm_factory()
             except Exception:
                 llm = None
+        rec = self._asked_record(case, session)
+        out = cp.ask(question, cp.clean(rec), llm, system_prompt=cp.ADVISE_SYSTEM_PROMPT)
+        text = out["answer"]
+        if out.get("mode") != "ai" and out.get("note"):
+            text += f"\n\n({out['note']})"
+        msg = self._say(case, text, kind="answer", stage=self.stage_of_role(session["user"]["role"]))
+        msg["provenance"] = out.get("mode")
+        self._log(case, "chat_question", session, question=question[:300], answered_by=out.get("mode"))
+
+    def _asked_record(self, case: dict, session: dict) -> dict:
         rec = self._record(case)
         st = self.stage(case["stage"])
         rec["asked_by"] = {"role": self.role_label(session["user"]["role"]),
@@ -2538,13 +2557,7 @@ class FlowService:
                            + (["“Record verification” / “Proceed with justification” — Mandatory checks card"]
                               if any(i.get("open") for i in (self._checks_view(case)
                                                              or {}).get("items") or []) else [])}
-        out = cp.ask(question, cp.clean(rec), llm, system_prompt=cp.ADVISE_SYSTEM_PROMPT)
-        text = out["answer"]
-        if out.get("mode") != "ai" and out.get("note"):
-            text += f"\n\n({out['note']})"
-        msg = self._say(case, text, kind="answer", stage=self.stage_of_role(session["user"]["role"]))
-        msg["provenance"] = out.get("mode")
-        self._log(case, "chat_question", session, question=question[:300], answered_by=out.get("mode"))
+        return rec
 
     def _record(self, case: dict) -> dict:
         """What Copilot may answer from: this proposal's fields, overrides, checks and the CAM engine's view."""

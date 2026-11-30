@@ -27,6 +27,9 @@ python -m pytest tests -q                            # ~400 tests, offline, ~3 m
 
 ## 2. Architecture
 
+This is the code as it is today. Where it is heading (agents on Agent Runtime, switchable connectors, the MVP
+plan) is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ```
  Browser ──► /los (src/ui/templates/flow.html + static/js/flow/flow.js, Alpine.js)
                 │  JSON over /api/flow/*  (src/api/routers/flow.py)

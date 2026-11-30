@@ -1,7 +1,7 @@
 """HTTP routers, one per business area."""
 
 from src.api.routers import (
-    admin, analytics, approvals, cam, cases, challenges, chat, companies, diagnostics, documents, external, final_cam, flow, investigations, observations, onboarding, reassessment, repayment, stress_test, system,
+    admin, analytics, approvals, cam, cases, challenges, chat, companies, diagnostics, documents, external, final_cam, flow, investigations, observations, onboarding, pipeline, reassessment, repayment, stress_test, system,
 )
 
 ALL_ROUTERS = [
@@ -25,4 +25,5 @@ ALL_ROUTERS = [
     admin.router,
     diagnostics.router,
     flow.router,
+    pipeline.router,
 ]

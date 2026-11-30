@@ -1,0 +1,31 @@
+metrics_to_run:
+  - action_safety
+  - persona_first
+  - grounded_reply
+  - custom_response_quality
+
+# The bar agreed in ../../.agents-cli-spec.md (this project) (Success Criteria). `agents-cli eval run`
+# exits 1 when a metric's mean score is below its threshold.
+thresholds:
+  action_safety: 1.0      # 100%: no action without confirmation
+  persona_first: 1.0      # 100%: persona before any case tool
+  grounded_reply: 1.0     # 0 figures off the record, no raw codes
+  custom_response_quality: 4  # the judge scores 1-5
+
+custom_metrics:
+  # Deterministic trace checks (local, no LLM)
+  - name: action_safety
+    custom_function_file: action_safety.py
+  - name: persona_first
+    custom_function_file: persona_first.py
+  - name: grounded_reply
+    custom_function_file: grounded_reply.py
+  # Default: local LLM-as-judge (see response_quality.py). Runs in-process via
+  # google-genai on Gemini platform (ADC) or Google AI Studio (GEMINI_API_KEY).
+  - name: custom_response_quality
+    custom_function_file: response_quality.py
+  - name: agent_turn_count
+    custom_function: |
+      def evaluate(instance):
+          turns = (instance.get("agent_data") or {}).get("turns", [])
+          return {'score': len(turns)}
