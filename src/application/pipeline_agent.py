@@ -11,7 +11,8 @@ Where the agent is (``adk`` only):
   PIPELINE_AGENT_URL       the agent's ADK server (local: ``agents-cli playground`` / ``agents-cli run
                            --start-server``; or a Cloud Run deployment): POST /apps/app/users/{u}/sessions,
                            then POST /run
-  PIPELINE_AGENT_RESOURCE  an Agent Runtime deployment (projects/…/reasoningEngines/…) — wired in MVP step 2
+  PIPELINE_AGENT_RESOURCE  an Agent Runtime deployment (projects/…/locations/…/reasoningEngines/…): the same
+                           routes through Agent Runtime's /api passthrough, with the LOS's Google credentials
 
 The agent calls the LOS back at the URL it is configured with (its own LOS_BASE_URL), with the shared
 service token ``PIPELINE_SERVICE_TOKEN``.
@@ -92,25 +93,56 @@ def drive(pipeline, entity_id: str, company: dict, on_progress=None, stores=None
         RUNS.close(run_.run_id)
 
 
+_CREDENTIALS = None
+
+
+def _target() -> tuple[str, dict]:
+    """The agent's base URL and auth headers.
+
+    Agent Runtime serves the container's own HTTP routes under an ``/api`` passthrough
+    (``https://{location}-aiplatform.googleapis.com/reasoningEngines/v1/{resource}/api/...``), called with
+    the LOS's Google credentials (its service account on Cloud Run, ADC on a laptop). A plain server
+    (local or Cloud Run) is called at PIPELINE_AGENT_URL without them.
+    """
+    global _CREDENTIALS
+    resource = (os.getenv("PIPELINE_AGENT_RESOURCE") or "").strip().strip("/")
+    if resource:
+        parts = resource.split("/")
+        if len(parts) < 6 or parts[0] != "projects" or parts[2] != "locations":
+            raise ValueError(f"PIPELINE_AGENT_RESOURCE is not projects/…/locations/…/reasoningEngines/…: {resource}")
+        if _CREDENTIALS is None:
+            import google.auth
+            _CREDENTIALS, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        if not _CREDENTIALS.valid:
+            import google.auth.transport.requests
+            _CREDENTIALS.refresh(google.auth.transport.requests.Request())
+        url = f"https://{parts[3]}-aiplatform.googleapis.com/reasoningEngines/v1/{resource}/api"
+        return url, {"Authorization": f"Bearer {_CREDENTIALS.token}"}
+    url = (os.getenv("PIPELINE_AGENT_URL") or "").rstrip("/")
+    if not url:
+        raise ValueError("Neither PIPELINE_AGENT_RESOURCE nor PIPELINE_AGENT_URL is set")
+    return url, {}
+
+
 def run(run_id: str, entity_id: str) -> None:
     """Have the agent drive run ``run_id`` to the end. Returns when the agent finished."""
-    url = (os.getenv("PIPELINE_AGENT_URL") or "").rstrip("/")
-    if os.getenv("PIPELINE_AGENT_RESOURCE") and not url:
-        raise AgentUnavailable("Agent Runtime deployment is not wired yet (MVP step 2)")
-    if not url:
-        raise AgentUnavailable("PIPELINE_AGENT_URL is not set")
+    try:
+        url, headers = _target()
+    except Exception as e:
+        raise AgentUnavailable(str(e)) from e
     user = f"los-{entity_id}"
     message = {"role": "user", "parts": [{"text": json.dumps({"run_id": run_id, "entity_id": entity_id})}]}
     http = _client()
     try:
-        s = http.post(f"{url}/apps/{APP_NAME}/users/{user}/sessions", json={})
+        s = http.post(f"{url}/apps/{APP_NAME}/users/{user}/sessions", json={}, headers=headers)
         s.raise_for_status()
         session_id = s.json()["id"]
     except Exception as e:                       # nothing ran yet: the caller may fall back
         raise AgentUnavailable(f"credit-pipeline agent not reachable at {url}: {e}") from e
     try:
-        r = http.post(f"{url}/run", json={"app_name": APP_NAME, "user_id": user, "session_id": session_id,
-                                          "new_message": message})
+        r = http.post(f"{url}/run", headers=headers,
+                      json={"app_name": APP_NAME, "user_id": user, "session_id": session_id,
+                            "new_message": message})
     except Exception as e:
         raise AgentFailed(f"credit-pipeline agent call failed: {e}") from e
     if r.status_code >= 400:
