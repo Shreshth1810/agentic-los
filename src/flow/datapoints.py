@@ -401,9 +401,14 @@ def from_engine(case: dict) -> dict[str, dict]:
     if col.get("collaterals"):
         lines = [f"{c.get('type')}: {c.get('description')} — market value ₹{float(c.get('market_value_cr') or 0):,.2f} Cr"
                  for c in col["collaterals"]]
-        cover = col.get("coverage_ratio_market")
-        if cover is not None:
-            lines.append(f"Cover: {float(cover):.2f}x of the ₹{float(col.get('facility_amount_cr') or 0):,.2f} Cr facility")
+        # both bases, named: the policy's cover test (and its key term) is on forced-sale value; market value is higher
+        mkt, fsv = col.get("coverage_ratio_market"), col.get("coverage_ratio_fsv")
+        amt = f"₹{float(col.get('facility_amount_cr') or 0):,.2f} Cr facility"
+        if fsv is not None and mkt is not None:
+            lines.append(f"Cover of the {amt}: {float(fsv):.2f}x on forced-sale value (the policy basis); "
+                         f"{float(mkt):.2f}x on market value")
+        elif mkt is not None:
+            lines.append(f"Cover: {float(mkt):.2f}x of the {amt} on market value")
         put("security", _bullets(lines), "security")
     put("key_terms", _bullets(case.get("conditions") or []), "conditions")
     put("covenants", _bullets(case.get("covenants_proposed") or []), "covenants")

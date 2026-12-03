@@ -24,6 +24,7 @@ const ICONS = {
   back: '<path d="M19 12H5M11 6l-6 6 6 6"/>',
   dot: '<circle cx="12" cy="12" r="4"/>',
   chat: '<path d="M4 5h16v11H9l-5 4z"/>',
+  chev: '<path d="m9 6 6 6-6 6"/>',
   more: '<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>',
   reset: '<path d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4"/>',
   layers: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
@@ -79,7 +80,7 @@ function flowApp() {
     qa: {},
     search: '',
     borrowers: [],
-    nc: { open: false, mode: 'borrower', entity_id: '', bsector: '', search: '', product: 'working_capital', amount_cr: '',
+    nc: { open: false, mode: 'borrower', entity_id: '', bsector: '', search: '', listOpen: false, hi: 0, product: 'working_capital', amount_cr: '',
           tenor_months: 12, purpose: '', name: '', cin: '', pan: '', sector: 'manufacturing' },
     c: null,
     tab: 'overview',
@@ -93,7 +94,13 @@ function flowApp() {
     btPoll: null,
     busy: false,
     msg: '',
-    chatOpen: false,
+    chatOpen: false,          // the Copilot panel: closed until opened, or until Copilot needs an answer
+    askSeen: {},              // Copilot questions already opened for (so a closed panel is not reopened for them)
+    help: { intro: '', msgs: [], text: '', busy: false, sugg: [] },   // Copilot as the help guide off a proposal
+    clearedAt: {},            // Clear chat: per proposal, how many messages this officer has cleared from view
+    tour: { on: false, steps: [], i: 0, spot: '', cardPos: '' },   // the one-minute tour
+    tourOffer: false,         // the first-time "Take a tour?" note (shown once per officer)
+    navOpen: { sections: true, actions: false },   // the side menu's groups for an open proposal (remembered)
     chatText: '',
     chatBusy: false,
     expandedMsg: {},
@@ -101,9 +108,19 @@ function flowApp() {
     evidence: null,
     dlg: { open: false, title: '', text: '', value: '', required: false, ok: 'OK', resolve: null, input: true },
     toast: null,
+    blkAll: false,            // the action bar: all blockers shown (otherwise the first three)
+    askMore: false,           // Copilot's request box: the full text (otherwise two lines)
+    srcShowAll: false,        // Data Sources: every source (otherwise only those that need the officer)
+    dropOn: false,            // Data Sources: documents being dragged over the card
     poll: null,
     srcPoll: null,
     anaPoll: null,
+    offline: false,           // a poll could not reach the server: "Reconnecting…" is shown while it retries
+    netFails: 0,
+    camWatch: {},             // proposals whose CAM is being written (case id → borrower), watched after you leave them
+    camWatchPoll: null,
+    camSeen: {},              // proposals whose "CAM ready" this officer already saw on screen (not new in the bell)
+    timelineState: '',        // the activity log: '' | 'loading' | 'error'
     srcView: null,
     fsRows: [['revenue_operating', 'Revenue from operations'], ['other_income', 'Other income'], ['ebitda', 'EBITDA (incl. other income)'],
              ['finance_cost', 'Finance cost'], ['depreciation', 'Depreciation'], ['pbt', 'Profit before tax'], ['pat', 'Profit after tax'],
@@ -118,6 +135,11 @@ function flowApp() {
               'trading', 'hospitality', 'healthcare', 'energy'],
 
     async init() {
+      try { const qs = JSON.parse(localStorage.getItem('flow.queue') || 'null'); if (qs) { this.queueTab = qs.queueTab || 'mine'; Object.assign(this.filter, qs.filter || {}); } } catch (e) {}
+      const saveQ = () => { try { localStorage.setItem('flow.queue', JSON.stringify({ queueTab: this.queueTab, filter: this.filter })); } catch (e) {} };
+      this.$watch('filter', saveQ); this.$watch('queueTab', saveQ);
+      this.$watch('tab', () => this.rememberTab());
+      try { this.navOpen = Object.assign(this.navOpen, JSON.parse(localStorage.getItem('flow.nav') || '{}')); } catch (e) {}
       this.dir = await this.get('/api/flow/directory');
       document.title = this.dir.product_name;
       try {
@@ -126,6 +148,8 @@ function flowApp() {
       } catch (e) { this.session = null; }
       if (this.session) await this.route();
       window.addEventListener('hashchange', () => this.route());
+      window.addEventListener('resize', () => this.tour.on && this.tourPlace());
+      this.maybeOfferTour();
     },
 
     async route() {
@@ -140,26 +164,52 @@ function flowApp() {
 
     // ── http ───────────────────────────────────────────────────────────────
     headers() { return this.session ? { 'X-Flow-Session': this.session.token } : {}; },
-    async req(method, url, body, isForm) {
+    async req(method, url, body, isForm, quiet) {
       const opts = { method, headers: this.headers() };
       if (body !== undefined) {
         if (isForm) opts.body = body;
         else { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
       }
-      const r = await fetch(url, opts);
+      let r;
+      try { r = await fetch(url, opts); }
+      catch (err) {
+        // the server could not be reached at all (network down, server restarting): no status
+        const e = new Error('Can’t reach the server — check your connection and try again');
+        if (!quiet) this.notify(e.message, 'error');
+        throw e;
+      }
       const data = await r.json().catch(() => ({}));
       if (r.status === 403 && /Sign in/.test(data.detail || '')) { this.signOut(); }
-      if (!r.ok) { const e = new Error(data.detail || ('Request failed (' + r.status + ')')); this.notify(e.message, 'error'); throw e; }
+      if (!r.ok) {
+        const e = new Error(data.detail || ('Request failed (' + r.status + ')')); e.status = r.status;
+        if (!quiet) this.notify(e.message, 'error');
+        throw e;
+      }
       return data;
     },
     get(url) { return this.req('GET', url); },
+    getQuiet(url) { return this.req('GET', url, undefined, false, true); },   // for polling: failures are handled by pollSafe
+    // one poll tick: a blip (network, server restart, 5xx) keeps the poll going and shows "reconnecting";
+    // a real refusal (4xx, e.g. the proposal was deleted) stops it with the reason
+    async pollSafe(fn, stop) {
+      try { await fn(); this.netOk(); }
+      catch (e) {
+        if (e.status && e.status < 500 && ![408, 429].includes(e.status)) { stop(); this.notify(e.message, 'error'); }
+        else this.netFail();
+      }
+    },
+    netFail() { this.netFails++; if (this.netFails >= 2) this.offline = true; },   // one missed tick is not shown
+    netOk() {
+      if (this.offline) this.notify('Reconnected — progress is up to date', 'ok');
+      this.offline = false; this.netFails = 0;
+    },
     post(url, body) { return this.req('POST', url, body === undefined ? {} : body); },
     put(url, body) { return this.req('PUT', url, body); },
     cp(path) { return '/api/flow/cases/' + this.c.case_id + path; },
     link(path) { return this.cp(path) + (path.includes('?') ? '&' : '?') + 'session=' + encodeURIComponent(this.session.token); },
-    notify(text, kind) {
-      this.toast = { text, kind: kind || 'ok' };
-      clearTimeout(this._t); this._t = setTimeout(() => { this.toast = null; }, kind === 'error' ? 7000 : 3500);
+    notify(text, kind, action) {
+      this.toast = { text, kind: kind || 'ok', action: action || null };
+      clearTimeout(this._t); this._t = setTimeout(() => { this.toast = null; }, action ? 9000 : kind === 'error' ? 7000 : 3500);
     },
 
     // ── sign-in ────────────────────────────────────────────────────────────
@@ -168,9 +218,12 @@ function flowApp() {
       try { localStorage.setItem('flow.session', JSON.stringify(this.session)); } catch (e) {}
       await this.loadQueue();
       await this.route();
+      this.maybeOfferTour();
     },
     signOut() {
-      this.session = null; this.c = null; this.stopPoll(); this.menuOpen = false;
+      this.help = { intro: '', msgs: [], text: '', busy: false, sugg: [] }; this.chatOpen = false; this.askSeen = {}; this.clearedAt = {};
+      this.session = null; this.c = null; this.stopPoll(); this.menuOpen = false; this.tourOffer = false; this.tour.on = false; this._seen = undefined;
+      this.camWatch = {}; this.camSeen = {}; this.offline = false; this.netFails = 0;
       try { localStorage.removeItem('flow.session'); } catch (e) {}
     },
     role() { return this.session ? this.session.user.role : ''; },
@@ -272,6 +325,34 @@ function flowApp() {
     sectorLabel(s) { const t = String(s || '').replace(/_/g, ' '); return ({ nbfc: 'NBFC', it_services: 'IT services' })[s] || t.charAt(0).toUpperCase() + t.slice(1); },
     pickedBorrower() { return this.borrowers.find(b => b.entity_id === this.nc.entity_id) || null; },
     pickById(id) { const b = this.borrowers.find(x => x.entity_id === id); if (b) this.pickBorrower(b); },
+    // the borrower search (name or CIN, as you type): within the chosen sector, best matches first
+    bsHits() {
+      const q = this.nc.search.trim().toLowerCase();
+      const all = this.sectorBorrowers();
+      if (!q) return all.slice(0, 50);
+      const hay = b => (b.company_name + ' ' + (b.cin || '') + ' ' + (b.pan || '') + ' ' + b.entity_id).toLowerCase();
+      const starts = b => b.company_name.toLowerCase().startsWith(q) || (b.cin || '').toLowerCase().startsWith(q);
+      const hits = all.filter(b => hay(b).includes(q));
+      return hits.filter(starts).concat(hits.filter(b => !starts(b))).slice(0, 50);
+    },
+    bsTyped() {
+      this.nc.listOpen = true; this.nc.hi = 0;
+      const p = this.pickedBorrower();
+      if (p && this.nc.search !== p.company_name) this.nc.entity_id = '';   // typing again drops the earlier choice
+    },
+    bsMove(d) {
+      const n = this.bsHits().length; if (!n) return;
+      this.nc.listOpen = true; this.nc.hi = (this.nc.hi + d + n) % n;
+      this.$nextTick(() => { const el = document.querySelector('.bs-list li.hi'); if (el) el.scrollIntoView({ block: 'nearest' }); });
+    },
+    bsEnter() { const b = this.bsHits()[this.nc.hi]; if (this.nc.listOpen && b) this.bsPick(b); },
+    bsPick(b) {
+      this.nc.listOpen = false;
+      if (b.open_case) {                                   // already has a proposal in progress: open that instead
+        this.nc.open = false; location.hash = 'case/' + b.open_case; return;
+      }
+      this.nc.search = b.company_name; this.pickBorrower(b);
+    },
     pickBorrower(b) {
       this.nc.entity_id = b.entity_id;
       this.nc.product = b.facility.product || 'working_capital';
@@ -286,8 +367,9 @@ function flowApp() {
       this.busy = true;
       try {
         const v = await this.post('/api/flow/cases', body);
-        this.nc.open = false; this.borrowers = [];
+        this.nc.open = false; this.borrowers = []; this.nc.search = ''; this.nc.entity_id = '';
         this.setCase(v); location.hash = 'case/' + v.case_id;
+        this.notify('Proposal ' + v.case_id + ' created — next: ' + (v.acquisition ? 'add the documents in Data Sources' : 'Generate CAM on Documents & CAM'), 'ok');
       } finally { this.busy = false; }
     },
     // ── one proposal's lifecycle (the borrower's other proposals are never touched) ──
@@ -353,14 +435,22 @@ function flowApp() {
       this.c = v; this.page = 'case';
       if (first) {
         this.dataGroup = ''; this.showTimeline = false; this.timeline = []; this.edit = null; this.cursor = { missing: -1, skipped: -1 }; this.expandedMsg = {};
-        this.tab = this.defaultTab(v); window.scrollTo({ top: 0 });
+        this.tab = this.savedTab(v) || this.defaultTab(v); window.scrollTo({ top: 0 });
+        if (this.tab === 'activity') this.loadTimeline();
       }
-      if (v.cam && v.cam.state === 'running') this.startPoll(); else this.stopPoll();
+      // Copilot opens by itself only for a new question it needs this officer to answer
+      const ak = v.ask && v.is_mine && v.status === 'open' ? v.case_id + ':' + (v.ask.msg || v.ask.text) : '';
+      if (ak && !this.askSeen[ak]) { this.askSeen[ak] = true; this.chatOpen = true; }
+      if (v.cam && v.cam.state === 'running') this.startPoll(); else { this.stopPoll(); delete this.camWatch[v.case_id]; }
       if (this.acquiring()) this.startSrcPoll(); else this.stopSrcPoll();
       this.$nextTick(() => this.scrollChat());
       // an ingested CAM being analysed by the engine: refresh until the risk view is in
       const analysing = v.cam && v.cam.mode === 'upload' && (v.cam.analysis || {}).state === 'running';
-      if (analysing && !this.anaPoll) this.anaPoll = setInterval(() => this.refresh(), 3000);
+      if (analysing && !this.anaPoll) this.anaPoll = setInterval(() => {
+        if (!this.c || this.page !== 'case') { clearInterval(this.anaPoll); this.anaPoll = null; return; }
+        this.pollSafe(async () => this.setCase(await this.getQuiet('/api/flow/cases/' + this.c.case_id)),
+                      () => { clearInterval(this.anaPoll); this.anaPoll = null; });
+      }, 3000);
       if (!analysing && this.anaPoll) { clearInterval(this.anaPoll); this.anaPoll = null; }
     },
 
@@ -389,6 +479,17 @@ function flowApp() {
       if (v.status === 'open' && v.can_cam && v.cam.state !== 'ready') return 'docs';
       return 'overview';
     },
+    // the section last viewed on a proposal, kept while the proposal is at the same stage (a new stage opens on its
+    // own default section)
+    tabKey(v) { return this.session && v ? 'flow.tab.' + this.session.user.id + '.' + v.case_id : ''; },
+    savedTab(v) {
+      try {
+        const x = JSON.parse(localStorage.getItem(this.tabKey(v)) || 'null');
+        if (x && x.stage === v.stage && x.status === v.status && this.tabs().some(t => t.id === x.tab)) return x.tab;
+      } catch (e) {}
+      return '';
+    },
+    rememberTab() { try { if (this.c) localStorage.setItem(this.tabKey(this.c), JSON.stringify({ tab: this.tab, stage: this.c.stage, status: this.c.status })); } catch (e) {} },
     showTab(t) {
       this.tab = t;
       if (t === 'activity') this.loadTimeline();
@@ -413,7 +514,7 @@ function flowApp() {
       if (c.cam.state === 'running') add('info', 'The CAM is being generated · ' + ((c.progress && c.progress.percent) || 0) + '%', 'View progress', () => this.reveal('sec-cam'));
       if (c.cam.state === 'failed' && (c.can_cam || c.can_rerun)) add('bad', 'CAM generation stopped — resume it', 'Go', () => this.reveal('sec-cam'));
       if (c.cam.stale && c.can_rerun) add('warn', 'The CAM is out of date: ' + (c.cam.stale_reason || 'figures changed'), 'Re-run', () => this.reveal('sec-cam'));
-      if (c.editable && c.counts.missing) add('bad', c.counts.missing + ' credit data field(s) pending', 'Go to field', () => this.goTo('missing'));
+      if (c.editable && c.counts.missing) add('warn', c.counts.missing + (c.counts.missing === 1 ? ' credit data field' : ' credit data fields') + ' pending', 'Go to field', () => this.goTo('missing'));
       if (c.checks && c.checks.open && c.checks.can_note) add('warn', c.checks.open + ' mandatory check(s) open', 'Review', () => this.reveal('sec-checks'));
       const oc = c.sanction ? [] : this.openChallenges();
       if (oc.length && ['credit_risk', 'sanction'].includes(c.stage)) add('warn', oc.length + ' key risk challenge(s) to answer', 'Answer', () => this.reveal('sec-chal'));
@@ -439,12 +540,14 @@ function flowApp() {
       if (this.srcPoll) return;
       this.srcPoll = setInterval(async () => {
         if (!this.c || this.page !== 'case') return this.stopSrcPoll();
-        try {
-          const v = await this.get('/api/flow/cases/' + this.c.case_id);
+        const id = this.c.case_id;
+        await this.pollSafe(async () => {
+          const v = await this.getQuiet('/api/flow/cases/' + id);
+          if (!this.c || this.c.case_id !== id) return;          // the officer moved on while the request was out
           const was = this.acquiring();
           this.c = v;
           if (!this.acquiring()) { this.stopSrcPoll(); this.setCase(v); if (was) this.notify(v.cam && v.cam.state === 'running' ? 'Data gathered — the CAM engine has started' : 'Data sources updated', 'ok'); }
-        } catch (e) { this.stopSrcPoll(); }
+        }, () => this.stopSrcPoll());
       }, 1500);
     },
     stopSrcPoll() { if (this.srcPoll) { clearInterval(this.srcPoll); this.srcPoll = null; } },
@@ -462,6 +565,38 @@ function flowApp() {
         reading: { text: 'Reading…', cls: 'tg-blue' }, rejected: { text: 'Rejected', cls: 'tg-red' },
         failed: { text: s.mode === 'api' ? 'API unavailable' : 'Failed', cls: 'tg-red' }, match: { text: 'Potential match', cls: 'tg-red' },
         not_found: { text: 'Not found', cls: 'tg-amber' }, pending: { text: 'Pending', cls: 'tg-grey' } })[s.status] || { text: s.status, cls: 'tg-grey' };
+    },
+    // the bell: updates since this officer last opened it
+    seenKey() { return this.session ? 'flow.seen.' + this.session.user.id : ''; },
+    seenAt() { if (this._seen === undefined) { try { this._seen = localStorage.getItem(this.seenKey()) || ''; } catch (e) { this._seen = ''; } } return this._seen; },
+    isNewUpdate(u) { return (u.at || '') > this.seenAt() && !(u.kind === 'cam_ready' && this.camSeen[u.case_id]); },
+    newUpdates() { return ((this.q && this.q.updates) || []).filter(u => this.isNewUpdate(u)); },
+    markSeen() {
+      const latest = ((this.q && this.q.updates) || []).reduce((a, u) => (u.at || '') > a ? u.at : a, this.seenAt());
+      setTimeout(() => { this._seen = latest; try { localStorage.setItem(this.seenKey(), latest); } catch (e) {} }, 2500);
+    },
+    // the next proposal waiting for this officer (the queue is sorted most urgent first)
+    nextMine() { return ((this.q && this.q.mine) || []).find(r => !this.c || r.case_id !== this.c.case_id) || null; },
+    openNext() { const n = this.nextMine(); if (n) location.hash = 'case/' + n.case_id; },
+    // Data Sources: only what needs the officer by default
+    srcAll() { return ((this.c && this.c.acquisition && this.c.acquisition.groups) || []).flatMap(g => g.sources); },
+    srcNeedsMe(x) { return !['fetched', 'read', 'match'].includes(x.status) && (x.requirement === 'required' || x.status === 'failed' || x.status === 'reading'); },
+    srcNeeds() { return this.srcAll().filter(x => this.srcNeedsMe(x)); },
+    // several documents at once: each sorted to its source by the server
+    async autoUpload(fileList) {
+      const files = Array.from(fileList || []).filter(f => f && f.name);
+      if (!files.length || this.busy) return;
+      const fd = new FormData(); files.forEach(f => fd.append('files', f));
+      this.busy = true;
+      try {
+        const r = await this.req('POST', this.cp('/sources/auto'), fd, true);
+        this.setCase(r.view);
+        const placed = r.placed || [], unsure = r.unsure || [];
+        if (placed.length) this.notify(placed.length + ' document(s) sorted: ' + placed.map(p => p.label.split(':')[0].split(' (')[0]).join(', ')
+          + (unsure.length ? ' · ' + unsure.length + ' not recognised (' + unsure.map(u => u.file).join(', ') + ') — use Upload on its source' : ''), unsure.length ? 'error' : 'ok');
+        else this.notify('Could not tell which source ' + (unsure.length === 1 ? unsure[0].file + ' belongs to' : 'these documents belong to') + ' — use Upload on the right source', 'error');
+        if (unsure.length) this.srcShowAll = false;
+      } finally { this.busy = false; }
     },
     async uploadSource(sid, ev) {
       const files = Array.from(ev.target.files || []); ev.target.value = '';
@@ -481,7 +616,7 @@ function flowApp() {
       this.setCase(await this.post(this.cp('/verification/' + encodeURIComponent(v.id) + '/explain'), { text: note }));
       this.notify('Explanation recorded', 'ok');
     },
-    async refreshSources() { this.setCase(await this.post(this.cp('/sources/refresh'))); },
+    async refreshSources() { this.setCase(await this.post(this.cp('/sources/refresh'))); this.notify('The agents are checking the sources again', 'ok'); },
     async loadTestPack() {
       this.busy = true;
       try { this.setCase(await this.post(this.cp('/sources/test-pack'))); this.notify('Test pack loaded — the agents are reading the documents', 'ok'); }
@@ -491,23 +626,49 @@ function flowApp() {
     fmtNum(v) { return (v === null || v === undefined) ? '—' : Number(v).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); },
     async refresh() { if (this.c) this.setCase(await this.get('/api/flow/cases/' + this.c.case_id)); },
     startPoll() {
+      if (this.c) this.watchCam(this.c);
       if (this.poll) return;
       this.poll = setInterval(async () => {
         if (!this.c) return this.stopPoll();
-        try {
-          const p = await this.get(this.cp('/cam/progress'));
+        const id = this.c.case_id;
+        await this.pollSafe(async () => {
+          const p = await this.getQuiet(this.cp('/cam/progress'));
+          if (!this.c || this.c.case_id !== id) return;          // the officer moved on while the request was out
           this.c.progress = p.job; this.c.cam = Object.assign({}, this.c.cam, { state: p.cam.state });
           if (p.cam.state !== 'running') {
-            this.stopPoll(); await this.refresh();
+            this.stopPoll(); delete this.camWatch[id];
+            if (p.cam.state === 'ready') this.camSeen[id] = true;
+            await this.refresh();
             this.notify(p.cam.state === 'ready' ? 'CAM ready' : 'CAM generation stopped', p.cam.state === 'ready' ? 'ok' : 'error');
           }
-        } catch (e) { this.stopPoll(); }
+        }, () => this.stopPoll());
       }, 1500);
     },
     stopPoll() { if (this.poll) { clearInterval(this.poll); this.poll = null; } },
+    // a CAM keeps being written after the officer leaves the proposal: watch it, and say so when it is done
+    watchCam(c) {
+      this.camWatch[c.case_id] = c.borrower_name;
+      if (this.camWatchPoll) return;
+      this.camWatchPoll = setInterval(async () => {
+        const ids = Object.keys(this.camWatch);
+        if (!ids.length || !this.session) { clearInterval(this.camWatchPoll); this.camWatchPoll = null; return; }
+        for (const id of ids) {
+          if (this.page === 'case' && this.c && this.c.case_id === id) continue;   // on screen: its own poll reports it
+          await this.pollSafe(async () => {
+            const p = await this.getQuiet('/api/flow/cases/' + id + '/cam/progress');
+            if (p.cam.state === 'running') return;
+            const name = this.camWatch[id]; delete this.camWatch[id];
+            const open = { label: 'Open', fn: () => { location.hash = 'case/' + id; } };
+            if (p.cam.state === 'ready') this.notify('CAM ready for ' + name, 'ok', open);
+            else this.notify('CAM generation stopped for ' + name + ' — open it to resume', 'error', open);
+            if (this.page === 'pipeline') this.loadQueue();      // the bell and What’s next pick it up
+          }, () => { delete this.camWatch[id]; });
+        }
+      }, 5000);
+    },
     async generate() {
       this.busy = true;
-      try { const p = await this.post(this.cp('/cam/generate')); if (p.cam.state === 'running') { this.c.cam = p.cam; this.c.progress = p.job; this.startPoll(); } else await this.refresh(); }
+      try { const p = await this.post(this.cp('/cam/generate')); if (p.cam.state === 'running') { this.c.cam = p.cam; this.c.progress = p.job; this.startPoll(); this.notify('CAM generation started — you can keep working; this takes a minute or two', 'ok'); } else await this.refresh(); }
       finally { this.busy = false; }
     },
     async uploadCam(ev) {
@@ -554,10 +715,10 @@ function flowApp() {
     async saveEdit() {
       if (this.edit.needsReason && !this.edit.reason.trim()) { this.notify(this.edit.computed ? 'Say how you arrived at the figure — it is normally calculated' : 'State the rationale — the Sanctioning Authority sees it', 'error'); return; }
       this.busy = true;
-      try { this.setCase(await this.put(this.cp('/datapoints/' + this.edit.id), { value: this.edit.value, reason: this.edit.reason, challenge: this.edit.challenge || '' })); this.edit = null; }
+      try { const label = this.edit.label; this.setCase(await this.put(this.cp('/datapoints/' + this.edit.id), { value: this.edit.value, reason: this.edit.reason, challenge: this.edit.challenge || '' })); this.edit = null; this.notify((label ? label + ' saved' : 'Saved'), 'ok'); }
       finally { this.busy = false; }
     },
-    async skip(p) { this.setCase(await this.post(this.cp('/datapoints/' + p.id + '/skip'))); },
+    async skip(p) { this.setCase(await this.post(this.cp('/datapoints/' + p.id + '/skip'))); this.notify((p.label || 'Field') + ' marked not provided', 'ok'); },
     toggle(id) { this.expanded[id] = !this.expanded[id]; },
     goTo(status) {
       if (this.tab !== 'data' || this.dataGroup) { this.tab = 'data'; this.dataGroup = ''; return this.$nextTick(() => this.goTo(status)); }
@@ -578,10 +739,163 @@ function flowApp() {
         if (comment === null) return;
       }
       this.setCase(await this.post(this.cp('/changes/' + ch.id), { decision, comment }));
+      this.notify(decision === 'dispute' ? 'Override returned with your remarks' : 'Override concurred', 'ok');
     },
 
     // actions
     approveAct() { return ((this.c && this.c.actions) || []).find(a => a.id === 'approve') || {}; },
+    // the action bar's blockers: a short text, the full text (on hover) and where each is cleared (data only: a
+    // function here would be run by Alpine when the template reads it)
+    blockerList() {
+      const list = this.approveAct().blockers || [];
+      const pc = (this.c && this.c.pending_counts) || {};
+      const to = (target, goLabel) => ({ target, goLabel });
+      return list.map(b => {
+        let o = { text: b, full: b, target: '', goLabel: '' };
+        if (b.startsWith('Required data sources pending: ')) {
+          const n = pc.sources || 1;
+          o = { ...o, text: n > 1 ? n + ' required documents still needed' : b.split(' — ')[0].replace('Required data sources pending: ', 'Document still needed: '), ...to('sec-src', 'Upload') };
+        } else if (b.startsWith('Data verification failed')) o = { ...o, text: b.split(' — ')[0], ...to('sec-src', 'Review') };
+        else if (b.startsWith('Generate or ingest the CAM')) o = { ...o, text: 'The CAM has not been generated yet', ...to('sec-cam', 'Generate') };
+        else if (b.startsWith('CAM generation in progress')) o = { ...o, text: 'The CAM is being generated', ...to('sec-cam', 'View') };
+        else if (b.startsWith('CAM out of date')) o = { ...o, text: 'The CAM is out of date', ...to('sec-cam', 'Re-run') };
+        else if (b.startsWith('Mandatory fields pending: ')) {
+          const n = pc.fields || 1;
+          o = { ...o, text: n > 1 ? n + ' mandatory fields still missing' : b, ...to('missing', 'Fill in') };
+        }
+        else if (b.startsWith('Clarification')) o = { ...o, ...to('sec-queries', 'View') };
+        else if (/override\(s\)/.test(b)) o = { ...o, ...to('sec-ovr', 'Review') };
+        else if (/key risk challenge\(s\)/.test(b)) o = { ...o, text: b.split(': ')[0], ...to('sec-chal', 'Answer') };
+        else if (/deviation\(s\)|Hard rule failed/.test(b)) o = { ...o, text: b.split(': ')[0].split('. ')[0], ...to('sec-dev', 'Review') };
+        else if (/condition\(s\) precedent/.test(b)) o = { ...o, text: b.split(': ')[0], ...to('sec-cp', 'Review') };
+        else if (/disbursement request/i.test(b)) o = { ...o, ...to('sec-dd', 'Open') };
+        else if (b.startsWith('Compliance checks failing')) o = { ...o, text: b.split(': ')[0], ...to('sec-dd', 'Review') };
+        return o;
+      });
+    },
+    // ── the one-minute tour: offered once per officer, never forced; restart it from Copilot ("Take the tour") ──
+    tourKey() { return this.session ? 'flow.tour.' + this.session.user.id : ''; },
+    maybeOfferTour() {
+      if (!this.session) return;
+      let seen = false; try { seen = !!localStorage.getItem(this.tourKey()); } catch (e) {}
+      if (!seen) setTimeout(() => { if (this.session && !this.tour.on) this.tourOffer = true; }, 1200);
+    },
+    dismissTourOffer() { this.tourOffer = false; try { localStorage.setItem(this.tourKey(), 'dismissed'); } catch (e) {} },
+    isTourRequest(t) { return /^\s*(please\s+)?((take|start|show|give)( me)?( the| a)?\s+)?((1|one)[- ]minute\s+)?tour( again)?\s*[.!?]?\s*$/i.test(t); },
+    tourRoleText() {
+      return {
+        rm: 'As the **Relationship Manager** you start proposals, get the CAM written and the gaps filled, then submit them to Underwriting.',
+        credit_risk: 'As the **Credit Underwriter** you test each proposal: answer the key risk challenges, record mitigants for deviations, override figures with a rationale, then recommend it for sanction.',
+        sanctioning_authority: 'As the **Sanctioning Authority** you review the underwriting, concur with or return each override, approve or reject each deviation, then sanction.',
+        cad: 'In **Credit Administration** you collect and verify the conditions precedent and prepare the disbursement request.',
+        disbursement_authoriser: 'In **Disbursement Operations** you run the final compliance checklist and authorise the release.'
+      }[this.role()] || 'You work the proposals at your stage and move them on.';
+    },
+    listTourSteps() {
+      const firstCase = (this.q.mine[0] || this.q.all[0] || {}).case_id;
+      const st = [
+        { sel: 'queue', title: 'Your work queue', text: this.tourRoleText() + ' Proposals waiting for you are listed here; the yellow number counts them, and the bell at the top shows the same.' },
+        { sel: 'initiate', title: 'Start a proposal', text: 'Click **Initiate Proposal**, choose an existing borrower or type a new-to-bank prospect, and enter the facility. That is all — the agents and Copilot guide you from there.' },
+        { sel: 'stagebar', title: 'Every stage at a glance', text: 'The five stages of a loan, with how many proposals are at each. Click a stage to list only those.' },
+        { sel: 'search', title: 'Find any proposal', text: 'Type a borrower’s name, CIN or proposal ID.' },
+        { sel: 'copilot', title: 'Stuck? Ask Copilot', text: 'Ask in plain words — “How do I…?”, “Why can’t I submit?”, “What does DSCR mean?”. You can restart this tour from Copilot at any time.' }
+      ];
+      if (firstCase) st.push({ sel: 'header', title: 'Next: inside a proposal', text: 'Let’s open a proposal and see how working one looks.', next: 'Open a proposal →', go: firstCase });
+      return st;
+    },
+    caseTourSteps() {
+      const a = this.approveAct();
+      return [
+        { sel: 'header', title: 'The proposal at a glance', text: 'The borrower, the proposed limit, ratings and time against the SLA. The tracker shows which stage it is at and who holds it.' },
+        { sel: 'getstarted', title: 'Your steps, ticked for you', text: 'These steps tick themselves as you work. Click any step to jump straight to it.' },
+        { sel: 'todo', title: 'What needs you', text: 'Everything you must still do on this proposal, each with a button that takes you there.' },
+        { sel: 'proposal-menu', title: 'Sections and reports', text: 'Move between the parts of the proposal here. The yellow number counts the sections that need you. **Reports & Governance** has the audit trail and the other reports.' },
+        { sel: 'actionbar', title: 'Moving it on', text: (a.label ? '**' + a.label + '**' : 'The main button') + ' becomes active when nothing is holding the proposal. Anything holding it is listed on the left — click it to go there, or **Ask Copilot** what it means.' },
+        { sel: 'copilot', title: 'Copilot, on every proposal', text: 'Here Copilot answers from this proposal’s record and asks you for anything missing. That’s the tour — you are ready to go.' }
+      ];
+    },
+    tourEl(sel) {
+      // visible on screen (fixed elements such as the action bar have no offsetParent, so test the box itself)
+      return Array.from(document.querySelectorAll('[data-tour="' + sel + '"]')).find(e => {
+        const r = e.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden';
+      }) || null;
+    },
+    startTour(steps) {
+      this.tourOffer = false; this.chatOpen = false;
+      try { localStorage.setItem(this.tourKey(), 'taken'); } catch (e) {}
+      const all = steps || (this.page === 'case' ? this.caseTourSteps() : this.listTourSteps());
+      this.tour.steps = all.filter(x => x.go || this.tourEl(x.sel));
+      if (!this.tour.steps.length) return;
+      this.tour.i = 0; this.tour.on = true; this.tourPlace();
+    },
+    tourStep() { return this.tour.steps[this.tour.i] || {}; },
+    async tourMove(d) {
+      const cur = this.tourStep();
+      if (d > 0 && cur.go) {                       // the hand-over from the queue to a proposal
+        this.tour.on = false;
+        location.hash = 'case/' + cur.go;
+        await this.open(cur.go);
+        if (this.chatOpen) this.chatOpen = false;
+        return setTimeout(() => this.startTour(this.caseTourSteps()), 600);
+      }
+      const i = this.tour.i + d;
+      if (i >= this.tour.steps.length) return this.endTour();
+      if (i < 0) return;
+      this.tour.i = i; this.tourPlace();
+    },
+    endTour() { this.tour.on = false; },
+    tourPlace() {
+      const step = this.tourStep();
+      const el = this.tourEl(step.sel);
+      if (!el) { this.tour.spot = 'display:none'; this.tour.cardPos = 'top:50%;left:50%;transform:translate(-50%,-50%)'; return; }
+      el.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      const r = el.getBoundingClientRect(), pad = 6, W = window.innerWidth, H = window.innerHeight, cw = 340;
+      this.tour.spot = `top:${r.top - pad}px;left:${r.left - pad}px;width:${r.width + 2 * pad}px;height:${r.height + 2 * pad}px`;
+      const below = r.bottom + 14 + 190 < H;
+      const top = below ? r.bottom + 14 : Math.max(12, r.top - 14 - 190);
+      const left = Math.min(Math.max(12, r.left), W - cw - 12);
+      this.tour.cardPos = `top:${top}px;left:${left}px;width:${cw}px`;
+    },
+
+    // Get started: the RM's steps at Origination, each ticked from the proposal's own state (nothing to tick by hand)
+    startSteps() {
+      const c = this.c;
+      if (!c || c.status !== 'open' || !c.is_mine || c.stage !== ((c.chain || [])[0] || {}).id) return [];
+      const pc = c.pending_counts || {};
+      const camReady = c.cam && c.cam.state === 'ready';
+      const steps = [];
+      if (c.acquisition) steps.push({ id: 'docs', label: 'Add documents', go: 'sec-src', done: !pc.sources && c.acquisition.state !== 'running' && !!(c.acquisition.counts || {}).total,
+        hint: pc.sources ? pc.sources + ' required document(s) still needed' : 'All required documents are in' });
+      steps.push({ id: 'cam', label: c.cam && c.cam.state === 'running' ? 'Generating CAM…' : 'Generate CAM', go: 'sec-cam', done: camReady,
+        hint: camReady ? 'The CAM is ready' : 'Documents & CAM → Generate CAM (AI)' });
+      steps.push({ id: 'fields', label: 'Fill missing fields', go: 'missing', done: camReady && !pc.fields,
+        hint: camReady ? (pc.fields ? pc.fields + ' mandatory field(s) still missing' : 'All mandatory fields are filled') : 'After the CAM is generated' });
+      const a = this.approveAct();
+      steps.push({ id: 'submit', label: a.label || 'Submit', go: 'submit', done: false,
+        hint: a.enabled ? 'Ready — click to submit' : 'Enabled when the steps before it are done' });
+      let now = false;
+      return steps.map(x => {
+        const state = x.done ? 'done' : (!now ? (now = true, 'now') : 'todo');
+        return { ...x, state };
+      });
+    },
+    startGo(st) {
+      if (st.go === 'submit') { const a = this.approveAct(); if (a.enabled) this.act(a); else this.notify('Not yet — ' + ((a.blockers || [])[0] || 'finish the steps before it'), 'error'); return; }
+      if (st.go === 'missing') { if (this.c.cam.state !== 'ready') { this.notify('Generate the CAM first — the fields are filled from it'); return this.reveal('sec-cam'); } return this.goTo('missing'); }
+      this.reveal(st.go);
+    },
+    // "Ask Copilot" on a blocker: one click opens the panel and asks how to clear it
+    askBlocker(b) {
+      this.chatOpen = true;
+      this.send('How do I clear this: ' + b.text);
+    },
+    blkGo(b) {
+      if (!b.target) return;
+      if (b.target === 'missing') this.goTo('missing');
+      else if (b.target === 'sec-dd') { this.tab = 'post'; this.$nextTick(() => this.flash(document.getElementById('sec-dd'))); }
+      else this.reveal(b.target);
+    },
     async act(a, prefill, challenge) {
       const just = a.id === 'approve' && (a.justify || []).length;
       const needs = a.id === 'reject' || a.id === 'send_back' || just;
@@ -591,7 +905,17 @@ function flowApp() {
         just ? 'Justification and mitigants (mandatory)' : needs ? 'Remarks (mandatory)' : 'Remarks (optional)', needs, a.label, prefill);
       if (comment === null) return;
       this.busy = true;
-      try { this.setCase(await this.post(this.cp('/action'), { action: a.id, comment, challenge: challenge || '' })); this.notify(a.label + ' — done', 'ok'); }
+      try {
+        const v = await this.post(this.cp('/action'), { action: a.id, comment, challenge: challenge || '' });
+        this.setCase(v);
+        // say where the proposal went, not just that the button worked
+        const who = ((v.chain || []).find(x => x.id === v.stage) || {}).who;
+        const where = v.status === 'open' ? ' — now at ' + v.stage_label + (!v.is_mine && who ? ', with ' + who : '')
+          : v.status === 'disbursed' ? ' — loan released' : v.status === 'rejected' ? ' — proposal declined' : '';
+        await this.loadQueue();
+        const nx = !v.is_mine || v.status !== 'open' ? this.nextMine() : null;
+        this.notify(a.label + where, 'ok', nx ? { label: 'Open next: ' + nx.borrower_name, fn: () => this.openNext() } : null);
+      }
       finally { this.busy = false; }
     },
 
@@ -625,7 +949,7 @@ function flowApp() {
         if (comment === null) return;
       }
       this.busy = true;
-      try { this.setCase(await this.post(this.cp('/deviations/' + encodeURIComponent(d.id)), { action, comment })); }
+      try { this.setCase(await this.post(this.cp('/deviations/' + encodeURIComponent(d.id)), { action, comment })); this.notify(action === 'reject' ? 'Deviation rejected — remarks recorded' : 'Deviation approved', 'ok'); }
       finally { this.busy = false; }
     },
     openChallenges() { return (this.c.against || []).filter(a => !(this.c.responses || {})[a.id]); },
@@ -681,15 +1005,16 @@ function flowApp() {
       if (!f) return;
       const fd = new FormData(); fd.append('file', f);
       this.busy = true;
-      try { this.setCase(await this.req('POST', this.cp('/conditions/' + condId + '/document'), fd, true)); }
+      try { this.setCase(await this.req('POST', this.cp('/conditions/' + condId + '/document'), fd, true)); this.notify(f.name + ' uploaded — the agent is checking it', 'ok'); }
       finally { this.busy = false; }
     },
     async confirmCond(cond) {
       const note = await this.ask('Confirm: ' + cond.label, cond.documents.length ? 'Confirm you have verified the original.' : 'No document is uploaded — record why the condition is met.', 'Verification note', !cond.documents.length, 'Confirm');
       if (note === null) return;
       this.setCase(await this.post(this.cp('/conditions/' + cond.id + '/confirm'), { note }));
+      this.notify(cond.label + ' — confirmed', 'ok');
     },
-    async reopenCond(cond) { this.setCase(await this.post(this.cp('/conditions/' + cond.id + '/confirm'), { reopen: true })); },
+    async reopenCond(cond) { this.setCase(await this.post(this.cp('/conditions/' + cond.id + '/confirm'), { reopen: true })); this.notify(cond.label + ' — re-opened', 'ok'); },
     async demoDocs() {
       this.busy = true;
       try {
@@ -713,7 +1038,11 @@ function flowApp() {
     },
     cpMet() { return this.cps().filter(k => ['verified', 'confirmed', 'auto'].includes(k.status)).length; },
     cpCount() { return this.cps().filter(k => k.status !== 'not_applicable').length; },
-    async loadTimeline() { this.showTimeline = true; this.timeline = await this.get(this.cp('/timeline')); },
+    async loadTimeline() {
+      this.showTimeline = true; this.timelineState = 'loading';
+      try { this.timeline = await this.get(this.cp('/timeline')); this.timelineState = ''; }
+      catch (e) { this.timelineState = 'error'; }
+    },
 
     // ── E2 / E5 mandatory checks, E7 incomplete fields, E8 go-to links ─────
     async checkNote(k, kind) {
@@ -736,11 +1065,19 @@ function flowApp() {
     goToField(id) { this.tab = 'data'; this.dataGroup = ''; this.$nextTick(() => this.flash(document.querySelector('.fld[data-id="' + id + '"]'))); },
     goToTarget(g) {
       if (!g) return;
+      if (g.target === 'missing') return this.goTo('missing');
+      if (g.target === 'sec-dd') { this.tab = 'post'; return this.$nextTick(() => this.flash(document.getElementById('sec-dd'))); }
       this.tab = g.row ? 'post' : this.tabOf(g.target);
       this.$nextTick(() => {
         const row = g.row ? document.querySelector('[data-cond="' + g.row + '"]') : null;
         this.flash(row || document.getElementById(g.target));
       });
+    },
+    // a long Copilot answer: what and why first; the step-by-step ("How to clear it", "To clear it") on request
+    stepsSplit(t) {
+      const text = String(t || '');
+      const m = text.match(/\n\n(\*\*How to clear it:\*\*[\s\S]*)$/);
+      return m && text.length > 320 ? [text.slice(0, m.index), m[1]] : [text, ''];
     },
     md(t) {
       // Copilot text: escaped, with **bold** for the names of buttons and sections; the Credit Copilot agent's
@@ -755,9 +1092,12 @@ function flowApp() {
     // ── Credit Copilot ─────────────────────────────────────────────────────
     mineMsg(m) { return m.from === 'user' || m.stage === this.myStage(); },
     chatItems() {
-      // the signed-in officer's messages in full; others' grouped by stage, one header per group (U10)
+      // the signed-in officer's messages in full; others' grouped by stage, one header per group (U10); messages
+      // before this officer's "Clear chat" are hidden on this screen only (the audit trail keeps them)
       const out = [];
-      for (const m of (this.c && this.c.chat) || []) {
+      const from = this.chatCleared();
+      for (const [i, m] of ((this.c && this.c.chat) || []).entries()) {
+        if (i < from) continue;
         if (this.mineMsg(m)) { if (!(this.c.ask && this.c.ask.msg === m.id)) out.push({ key: 'm' + m.id + m.from, m }); continue; }
         const last = out[out.length - 1];
         if (last && last.group && last.stage === m.stage) last.msgs.push(m);
@@ -765,16 +1105,43 @@ function flowApp() {
       }
       return out;
     },
+    // ── Clear chat: the panel starts afresh for this officer; nothing is deleted from the proposal's record ──
+    clearKey() { return this.c && this.session ? 'flow.cleared.' + this.session.user.id + '.' + this.c.case_id : ''; },
+    chatCleared() {
+      const k = this.clearKey(); if (!k) return 0;
+      if (!(k in this.clearedAt)) { let v = 0; try { v = Number(localStorage.getItem(k) || 0); } catch (e) {} this.clearedAt[k] = v; }
+      return this.clearedAt[k];
+    },
+    clearChat() {
+      if (this.page === 'case' && this.c) {
+        const k = this.clearKey(); const n = (this.c.chat || []).length;
+        this.clearedAt[k] = n; try { localStorage.setItem(k, String(n)); } catch (e) {}
+        this.notify('Chat cleared — the full conversation stays in the proposal’s audit trail', 'ok');
+      } else {
+        this.help.msgs = []; this.saveHelp(); this.help.sugg = this.help.sugg0 || this.help.sugg;
+        this.notify('Chat cleared', 'ok');
+      }
+    },
+    showEarlier() {
+      const k = this.clearKey(); this.clearedAt[k] = 0; try { localStorage.removeItem(k); } catch (e) {}
+    },
+    saveHelp() { try { sessionStorage.setItem('flow.help.' + this.session.user.id, JSON.stringify(this.help.msgs.slice(-60))); } catch (e) {} },
+    loadHelp() {
+      if (this.help.loaded || !this.session) return;
+      this.help.loaded = true;
+      try { this.help.msgs = JSON.parse(sessionStorage.getItem('flow.help.' + this.session.user.id) || '[]'); } catch (e) { this.help.msgs = []; }
+    },
     stageName(id) { const s = (this.c && this.c.chain || []).find(x => x.id === id); return s ? s.short : ''; },
     officerOf(id) { const s = (this.c && this.c.chain || []).find(x => x.id === id); return s ? s.who : ''; },
     async send(text) {
       const t = (text === undefined ? this.chatText : text).trim();
       if (!t) return;
+      if (this.isTourRequest(t)) { this.chatText = ''; return this.startTour(); }
       this.chatText = '';
       this.c.chat.push({ id: 'tmp' + Date.now(), from: 'user', name: this.session.user.name, stage: this.myStage(), text: t, quick: [] });
       this.$nextTick(() => this.scrollChat());
       this.chatBusy = true;
-      try { this.setCase(await this.post(this.cp('/chat'), { message: t })); }
+      try { this.setCase(await this.post(this.cp('/chat'), { message: t })); this.showLatestAnswer('chat-log'); }
       finally { this.chatBusy = false; }
     },
     async chatUpload(ev) {
@@ -782,7 +1149,48 @@ function flowApp() {
       if (this.c.ask.kind === 'source_doc') return this.uploadSource(this.c.ask.ref, ev);
       await this.uploadDoc(this.c.ask.ref, ev);
     },
-    scrollChat() { const el = document.getElementById('chat-log'); if (el) el.scrollTop = el.scrollHeight; },
+    scrollChat() { ['chat-log', 'help-log'].forEach(id => { const el = document.getElementById(id); if (el) el.scrollTop = el.scrollHeight; }); },
+    // after an answer: show the question just asked at the top, so the answer reads from its first line (scrolling
+    // to the bottom showed only the end of a long answer, which looked as if nothing had happened); the answer flashes
+    showLatestAnswer(id) {
+      setTimeout(() => {
+        const log = document.getElementById(id); if (!log) return;
+        const qs = log.querySelectorAll('.msg.user'); const q = qs[qs.length - 1];
+        if (q) log.scrollTop += q.getBoundingClientRect().top - log.getBoundingClientRect().top - 8;
+        const as = log.querySelectorAll('.msg.agent .bubble'); const a = as[as.length - 1];
+        if (a) { a.classList.remove('flash'); void a.offsetWidth; a.classList.add('flash'); }
+      }, 60);
+    },
+    toggleNav(k) {
+      this.navOpen[k] = !this.navOpen[k];
+      try { localStorage.setItem('flow.nav', JSON.stringify(this.navOpen)); } catch (e) {}
+    },
+    async openCopilot() {
+      this.chatOpen = true;
+      this.loadHelp();
+      if (this.page !== 'case' && !this.help.intro) {
+        try { const h = await this.get('/api/flow/help?page=' + this.page); this.help.intro = h.intro; this.help.sugg0 = h.suggestions || []; this.help.sugg = this.help.sugg0.filter(q => !this.help.msgs.some(m => m.from === 'user' && m.text === q)); } catch (e) {}
+      }
+      this.$nextTick(() => this.scrollChat());
+    },
+    async sendHelp(text) {
+      const t = (text === undefined ? this.help.text : text).trim();
+      if (!t || this.help.busy) return;
+      if (this.isTourRequest(t)) { this.help.text = ''; return this.startTour(); }
+      this.help.text = '';
+      this.loadHelp();
+      this.help.msgs.push({ from: 'user', text: t });
+      this.saveHelp();
+      this.help.busy = true;
+      this.$nextTick(() => this.scrollChat());
+      try {
+        const r = await this.post('/api/flow/help', { message: t, page: this.page });
+        this.help.msgs.push({ from: 'agent', text: r.answer });
+        this.saveHelp();
+        this.help.sugg = (r.suggestions || []).filter(s => !this.help.msgs.some(m => m.from === 'user' && m.text === s));
+      } catch (e) { this.help.msgs.push({ from: 'agent', text: 'I could not answer just now — try again.' }); }
+      finally { this.help.busy = false; this.showLatestAnswer('help-log'); }
+    },
 
     // ── analytics ──────────────────────────────────────────────────────────
     an() { return (this.report && this.report.analytics) || {}; },

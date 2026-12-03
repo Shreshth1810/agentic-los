@@ -52,10 +52,40 @@
         <span class="brand-mark"><svg viewBox="0 0 64 64" width="26" height="26"><path d="M18 40V24l14-8 14 8v16l-14 8z" fill="none" stroke="#c8a24a" stroke-width="5"/></svg></span>
         <span class="sn-name" x-text="dir.product_name"></span>
       </div>
-      <a :class="{on: page === 'pipeline' && queueTab === 'mine'}" @click="queueTab = 'mine'; goPipeline()"><span x-html="icon('queue')"></span><span>My Work Queue</span><b x-show="q.mine.length" x-text="q.mine.length"></b></a>
+      <a data-tour="queue" :class="{on: page === 'pipeline' && queueTab === 'mine'}" @click="queueTab = 'mine'; goPipeline()"><span x-html="icon('queue')"></span><span>My Work Queue</span><b x-show="q.mine.length" x-text="q.mine.length"></b></a>
       <a :class="{on: page === 'pipeline' && queueTab === 'all'}" @click="queueTab = 'all'; goPipeline()"><span x-html="icon('pipeline')"></span><span>Deal Pipeline</span></a>
       <a :class="{on: page === 'analytics'}" @click="openReport()"><span x-html="icon('chart')"></span><span>TAT &amp; Productivity</span></a>
       <a x-show="dir.features?.backtest" :class="{on: page === 'backtest'}" @click="openBacktest()"><span x-html="icon('shield')"></span><span>Back-test</span></a>
+      <!-- the open proposal: its sections (the same as the tabs) and its reports and housekeeping, as collapsible groups -->
+      <template x-if="page === 'case' && c">
+        <div class="sn-case" data-tour="proposal-menu">
+          <div class="sn-h">This proposal</div>
+          <div class="sn-sub"><span x-text="c.borrower_name"></span><span class="mono" x-text="c.case_id"></span></div>
+
+          <button class="sn-grp" @click="toggleNav('sections')" :aria-expanded="navOpen.sections">
+            <span x-html="icon('layers')"></span><span>Sections</span><b class="sn-count" x-show="tabs().some(t => t.n > 0)" x-text="tabs().filter(t => t.n > 0).length" :title="tabs().filter(t => t.n > 0).map(t => t.label).join(', ') + ' need your attention'"></b><span class="sn-chev" :class="{open: navOpen.sections}" x-html="icon('chev', 14)"></span>
+          </button>
+          <div class="sn-tree" x-show="navOpen.sections" x-transition.opacity>
+            <template x-for="t in tabs()" :key="'nav-' + t.id">
+              <a :class="{on: tab === t.id}" @click="showTab(t.id)"><span x-text="t.label"></span><b x-show="t.n" x-text="t.n"></b></a>
+            </template>
+          </div>
+
+          <button class="sn-grp" @click="toggleNav('actions')" :aria-expanded="navOpen.actions">
+            <span x-html="icon('doc')"></span><span>Reports &amp; Governance</span><span class="sn-chev" :class="{open: navOpen.actions}" x-html="icon('chev', 14)"></span>
+          </button>
+          <div class="sn-tree" x-show="navOpen.actions" x-transition.opacity>
+            <a :href="link('/audit-pack.html')" target="_blank"><span x-html="icon('shield', 14)"></span><span>Audit Trail Report</span></a>
+            <a :href="link('/ai-governance.html')" target="_blank"><span x-html="icon('spark', 14)"></span><span>AI Governance Pack</span></a>
+            <a x-show="c.sanction" :href="link('/sanction-letter.html')" target="_blank"><span x-html="icon('doc', 14)"></span><span>Sanction Letter</span></a>
+            <a :href="link('/audit-pack.json')" target="_blank"><span x-html="icon('download', 14)"></span><span>Audit data (JSON)</span></a>
+            <a x-show="c.can_withdraw" @click="withdrawCase()"><span x-html="icon('reset', 14)"></span><span>Withdraw this proposal</span></a>
+            <a x-show="c.can_archive && !c.archived" @click="archiveCase(true)"><span x-html="icon('layers', 14)"></span><span>Archive</span></a>
+            <a x-show="c.archived" @click="archiveCase(false)"><span x-html="icon('layers', 14)"></span><span>Restore from archive</span></a>
+            <a class="sn-danger" x-show="c.can_delete" @click="deleteCase()"><span x-html="icon('x', 14)"></span><span>Delete this proposal (demo)</span></a>
+          </div>
+        </div>
+      </template>
       <div class="sn-foot">
         <span class="env-tag on-dark" x-text="dir.environment" x-show="dir.environment"></span>
       </div>
@@ -64,23 +94,33 @@
     <div class="main">
       <!-- header -->
       <header class="topbar">
-        <div class="tb-search">
+        <div class="tb-search" data-tour="search">
           <span x-html="icon('search')"></span>
           <input placeholder="Search borrower, CIN or proposal ID" x-model="search" @focus="searchOpen = true" @input="searchOpen = true"
                  @keydown.escape="searchOpen = false" @keydown.enter="searchOpen = false; queueTab = 'all'; goPipeline()" @click.outside="searchOpen = false">
           <div class="dropdown search-dd" x-show="searchOpen && search.trim().length > 1" x-transition>
             <template x-for="r in searchHits()" :key="'s' + r.case_id">
               <a class="dd-item" :href="'#case/' + r.case_id" @click="searchOpen = false; search = ''">
-                <strong x-text="r.borrower_name"></strong><span x-text="r.case_id + ' · ' + (r.status === 'open' ? r.stage_short : closedAt(r)) + ' · ' + cr(r.amount_cr)"></span>
+                <strong x-text="r.borrower_name"></strong><span x-text="r.case_id + ' · ' + (r.status === 'open' ? r.stage_short + (r.next_step ? ' — ' + r.next_step.text : '') : closedAt(r)) + ' · ' + cr(r.amount_cr)"></span>
               </a>
             </template>
             <div class="dd-empty" x-show="!searchHits().length">No proposal matches — press Enter to filter the pipeline</div>
           </div>
         </div>
         <div class="tb-right">
-          <div class="bell-wrap">
-            <button class="icon-btn" @click="bellOpen = !bellOpen" title="Notifications"><span x-html="icon('bell', 18)"></span><i x-show="q.mine.length" x-text="q.mine.length"></i></button>
-            <div class="dropdown" x-show="bellOpen" @click.outside="bellOpen = false" x-transition>
+          <div class="bell-wrap" data-tour="bell">
+            <button class="icon-btn" @click="bellOpen = !bellOpen; if (bellOpen) markSeen()" title="Notifications"><span x-html="icon('bell', 18)"></span><i x-show="q.mine.length + newUpdates().length" x-text="q.mine.length + newUpdates().length"></i></button>
+            <div class="dropdown bell-dd" x-show="bellOpen" @click.outside="bellOpen = false" x-transition>
+              <template x-if="(q.updates || []).length">
+                <div>
+                  <div class="dd-head">Updates</div>
+                  <template x-for="(u, ui) in q.updates" :key="'u' + ui">
+                    <a class="dd-item upd" :class="['upd-' + u.kind, {fresh: isNewUpdate(u)}]" :href="'#case/' + u.case_id" @click="bellOpen = false">
+                      <strong x-text="u.text"></strong><span x-text="u.borrower_name + (u.detail ? ' — “' + u.detail.slice(0, 90) + (u.detail.length > 90 ? '…' : '') + '”' : '')"></span>
+                    </a>
+                  </template>
+                </div>
+              </template>
               <div class="dd-head">Assigned to you</div>
               <template x-for="r in q.mine" :key="'n' + r.case_id">
                 <a class="dd-item" :href="'#case/' + r.case_id" @click="bellOpen = false">
@@ -105,7 +145,10 @@
             <div class="eyebrow" x-text="session.user.role_label"></div>
             <h1 x-text="queueTab === 'mine' ? 'My Work Queue' : 'Deal Pipeline'"></h1>
           </div>
-          <button class="btn primary" x-show="role() === 'rm'" @click="nc.open = true"><span x-html="icon('plus')"></span> Initiate Proposal</button>
+          <div class="ph-right">
+            <button class="btn primary" data-tour="initiate" x-show="role() === 'rm'" @click="nc.open = true"><span x-html="icon('plus')"></span> Initiate Proposal</button>
+            <button class="cp-dock" data-tour="copilot" :class="{on: chatOpen}" @click="chatOpen ? (chatOpen = false) : openCopilot()" :title="chatOpen ? 'Close Credit Copilot' : 'Credit Copilot — ask about this proposal or how to use the app'"><span x-html="icon('spark', 16)"></span><span class="cp-dock-t">Copilot</span><i x-show="page === 'case' && c && c.ask && c.is_mine"></i></button>
+          </div>
         </div>
 
         <!-- executive summary -->
@@ -119,7 +162,7 @@
           <div class="kpi"><span>Auto-population</span><strong x-text="q.kpis?.auto_population_pct === null ? '—' : q.kpis?.auto_population_pct + '%'"></strong></div>
         </section>
         <!-- U7: open proposals by stage; click a stage to filter the list -->
-        <section class="stagebar" x-show="q.kpis">
+        <section class="stagebar" data-tour="stagebar" x-show="q.kpis">
           <template x-for="s in q.kpis?.by_stage || []" :key="s.stage">
             <button class="sb" :class="{on: filter.stage === s.stage, empty: !s.count}" @click="filter.stage = filter.stage === s.stage ? '' : s.stage; queueTab = 'all'" :title="'Show proposals at ' + s.label">
               <span class="sb-l" x-text="s.label"></span>
@@ -151,7 +194,7 @@
           </div>
           <div class="table-wrap">
             <table class="tbl">
-              <thead><tr><th class="sel-col" x-show="role() === 'rm'"><input type="checkbox" title="Select every proposal in the list that can be deleted" :checked="allPicked()" @change="pickAll($event.target.checked)"></th><th>Proposal</th><th>Borrower</th><th>Facility</th><th class="r">Exposure</th><th>Rating</th><th>Stage</th><th>Assigned to</th><th>Ageing · SLA</th><th>Status</th></tr></thead>
+              <thead><tr><th class="sel-col" x-show="role() === 'rm'"><input type="checkbox" title="Select every proposal in the list that can be deleted" :checked="allPicked()" @change="pickAll($event.target.checked)"></th><th>Proposal</th><th>Borrower</th><th>Facility</th><th class="r">Exposure</th><th>Rating</th><th>Stage</th><th>Assigned to</th><th>Ageing · SLA</th><th>What’s next</th></tr></thead>
               <tbody>
                 <template x-for="r in rows()" :key="r.case_id">
                   <tr class="click" :class="{picked: sel[r.case_id]}" @click="location.hash = 'case/' + r.case_id">
@@ -164,7 +207,11 @@
                     <td><span class="stage-pill" :class="{closed: r.status !== 'open'}" x-text="r.status === 'open' ? r.stage_short : closedAt(r)"></span><div class="sub" x-show="r.pending_changes" x-text="r.pending_changes + ' override(s) pending'"></div><div class="sub q-note" x-show="r.open_queries" x-text="r.open_queries + ' clarification(s) open' + (r.queries_for.includes(role()) && r.role !== role() ? ' — your answer needed' : '')"></div></td>
                     <td x-text="r.assigned_to || ''"></td>
                     <td><span class="sla" x-show="r.status === 'open'" :class="'sla-' + r.sla_state" x-text="hours(r.ageing_hours) + ' / ' + r.sla_hours + 'h'"></span><span class="muted sm" x-show="r.status !== 'open'" x-text="'Closed ' + shortDate(r.updated_at)"></span></td>
-                    <td><span class="status" :class="'s-' + r.status" x-text="{open: 'In progress', disbursed: 'Disbursed', rejected: 'Declined', withdrawn: 'Withdrawn'}[r.status]"></span><div class="sub" x-show="r.archived">Archived</div></td>
+                    <td class="next-col">
+                      <span x-show="r.status === 'open' && r.next_step" class="nx" :class="'nx-' + (r.next_step?.tone || 'todo')" x-text="r.next_step?.text"></span>
+                      <span class="sub" x-show="r.status === 'open' && r.next_step?.more" x-text="'+ ' + r.next_step?.more + ' more'"></span>
+                      <span class="status" x-show="r.status !== 'open' || !r.next_step" :class="'s-' + r.status" x-text="{open: 'In progress', disbursed: 'Disbursed', rejected: 'Declined', withdrawn: 'Withdrawn'}[r.status]"></span>
+                      <div class="sub" x-show="r.archived">Archived</div></td>
                   </tr>
                 </template>
               </tbody>
@@ -184,10 +231,14 @@
         <div class="skel skel-card"></div><div class="skel skel-card"></div>
       </main>
       <template x-if="page === 'case' && c">
-      <div class="case">
+      <div class="case" :class="{'cp-on': chatOpen}">
         <main class="case-main">
-          <div class="crumb"><a @click="goPipeline()">Pipeline</a> / <span class="mono" x-text="c.case_id"></span></div>
-          <section class="card head-card">
+          <div class="crumb"><span><a @click="goPipeline()">Pipeline</a> / <span class="mono" x-text="c.case_id"></span> / <b class="crumb-sec" x-text="(tabs().find(t => t.id === tab) || {}).label"></b></span>
+            <span class="crumb-r">
+            <button class="next-btn" x-show="nextMine()" @click="openNext()" :title="nextMine() ? 'Next waiting for you: ' + nextMine().borrower_name + (nextMine().next_step ? ' — ' + nextMine().next_step.text : '') : ''">
+              Next in my queue<span x-text="' (' + q.mine.filter(r => r.case_id !== c.case_id).length + ')'"></span> <span x-html="icon('chev', 13)"></span></button>
+            <button class="cp-dock" data-tour="copilot" :class="{on: chatOpen}" @click="chatOpen ? (chatOpen = false) : openCopilot()" :title="chatOpen ? 'Close Credit Copilot' : 'Credit Copilot — ask about this proposal or how to use the app'"><span x-html="icon('spark', 16)"></span><span class="cp-dock-t">Copilot</span><i x-show="page === 'case' && c && c.ask && c.is_mine"></i></button></span></div>
+          <section class="card head-card" data-tour="header">
             <div class="hc-top">
               <div>
                 <h1 x-text="c.borrower_name"></h1>
@@ -200,7 +251,7 @@
               <div class="hc-actions">
                 <span class="status lg" :class="'s-' + c.status" x-text="{open: 'In progress', disbursed: 'Disbursed', rejected: 'Declined', withdrawn: 'Withdrawn'}[c.status]"></span>
                 <a class="btn ghost sm" x-show="c.cam.state === 'ready'" :href="link('/cam.pdf')"><span x-html="icon('download')"></span> CAM</a>
-                <div class="menu-wrap">
+                <div class="menu-wrap only-s">
                   <button class="btn ghost sm" @click="menuOpen = !menuOpen" title="More"><span x-html="icon('more')"></span></button>
                   <div class="dropdown right" x-show="menuOpen" @click.outside="menuOpen = false" x-transition>
                     <a class="dd-item" :href="link('/audit-pack.html')" target="_blank" @click="menuOpen = false"><span x-html="icon('shield')"></span> Audit Trail Report</a>
@@ -217,10 +268,10 @@
             </div>
             <div class="hc-facts">
               <div><span>Proposed limit</span><strong class="num" x-text="cr(c.header.proposed_limit_cr)"></strong></div>
-              <div><span>Internal rating</span><strong><span class="grade" :class="grade(c.header.internal_rating)" x-text="c.header.internal_rating || '—'"></span></strong></div>
-              <div><span>External rating</span><strong :title="c.header.external_rating" x-text="c.header.external_rating || '—'"></strong></div>
+              <div><span>Internal rating</span><strong><span class="grade" x-show="c.header.internal_rating" :class="grade(c.header.internal_rating)" x-text="c.header.internal_rating"></span><span class="hc-na" x-show="!c.header.internal_rating" x-text="c.cam.state === 'ready' ? 'Not rated' : 'After CAM'"></span></strong></div>
+              <div><span>External rating</span><strong :title="c.header.external_rating" :class="{'hc-na': !c.header.external_rating}" x-text="c.header.external_rating || (c.cam.state === 'ready' ? 'Unrated' : 'After CAM')"></strong></div>
               <div><span>TAT so far</span><strong class="num" x-text="dur(c.header.tat_seconds)"></strong></div>
-              <div><span>Current stage</span><strong x-text="c.status === 'open' ? c.stage_label : '—'"></strong></div>
+              <div class="hc-stage"><span>Current stage</span><strong x-text="c.status === 'open' ? c.stage_label : '—'"></strong></div>
               <div><span>Ageing · SLA</span><strong><span class="sla" :class="'sla-' + c.header.sla_state" x-text="c.status === 'open' ? hours(c.header.ageing_hours) + ' / ' + c.header.sla_hours + 'h' : 'Closed'"></span></strong></div>
             </div>
             <ol class="tracker">
@@ -233,13 +284,20 @@
             </ol>
           </section>
 
-          <!-- U1: one tab per kind of work; counts show what is open -->
-          <nav class="case-tabs">
-            <span class="ct-name" x-text="c.borrower_name"></span>
-            <template x-for="t in tabs()" :key="t.id">
-              <button :class="{on: tab === t.id}" @click="showTab(t.id)"><span x-text="t.label"></span><b x-show="t.n" x-text="t.n"></b></button>
+          <!-- Get started (RM, Origination): the steps tick themselves from the proposal's state; each is one click
+               away; the strip goes once the proposal is submitted -->
+          <nav class="gs" data-tour="getstarted" x-show="startSteps().length" aria-label="Get started">
+            <span class="gs-h">Get started</span>
+            <template x-for="(st, si) in startSteps()" :key="st.id">
+              <button type="button" class="gs-s" :class="st.state" @click="st.go && startGo(st)" :title="st.hint">
+                <span class="gs-n" x-html="st.state === 'done' ? icon('check', 12) : String(si + 1)"></span>
+                <span x-text="st.label"></span>
+                <em x-show="st.state === 'now'">next</em>
+              </button>
             </template>
           </nav>
+          <!-- the sections are in the side menu (This proposal → Sections); below 1100px, where the side menu becomes
+               the bottom bar, this list takes their place -->
           <select class="input ct-select" x-model="tab" @change="showTab(tab)">
             <template x-for="t in tabs()" :key="t.id"><option :value="t.id" x-text="t.label + (t.n ? ' (' + t.n + ')' : '')"></option></template>
           </select>
@@ -247,7 +305,7 @@
           <template x-if="tab === 'overview'">
           <div class="pane">
               <!-- U15: what the signed-in officer must do here, each with a direct link -->
-              <section class="card todo" id="sec-todo" x-show="c.status === 'open'">
+              <section class="card todo" id="sec-todo" data-tour="todo" x-show="c.status === 'open'">
                 <div class="card-h">
                   <h3><span x-html="icon('check')"></span> <span x-text="c.is_mine || myQueries().length ? 'What needs you' : 'Where this proposal is'"></span></h3>
                   <span class="muted sm" x-show="c.is_mine" x-text="c.stage_label + ' · ' + hours(c.header.ageing_hours) + ' of ' + c.header.sla_hours + ' h SLA' + (c.clock_paused ? ' · clock paused' : '')"></span>
@@ -789,14 +847,13 @@
                     </template>
                   </div>
                 </div>
+                <!-- one line: the documents themselves are listed once, in Data Sources -->
                 <div class="prep-needs" x-show="c.cam_prep?.state === 'needs_data'">
-                  <strong>The CAM is waiting for:</strong>
-                  <ul><template x-for="n in c.cam_prep?.needs || []" :key="n.id"><li><b x-text="n.label"></b><span x-show="n.ask" x-text="' — ' + n.ask"></span></li></template></ul>
+                  <span x-text="'The CAM starts as soon as ' + ((c.cam_prep?.needs || []).length === 1 ? 'one more document is' : (c.cam_prep?.needs || []).length + ' more documents are') + ' in.'" :title="(c.cam_prep?.needs || []).map(n => n.label).join(', ')"></span>
                   <div class="prep-act">
                     <button class="btn primary sm" x-show="c.test_pack && !c.test_pack.loaded" @click="loadTestPack()" :disabled="busy"><span x-html="icon('doc')"></span> <span x-text="'Load test pack · ' + (c.test_pack?.name || '')"></span></button>
-                    <button class="btn ghost sm" @click="reveal('sec-src')"><span x-html="icon('upload')"></span> Upload in Data Sources</button>
+                    <button class="btn ghost sm" @click="reveal('sec-src')"><span x-html="icon('upload')"></span> Add them in Data Sources</button>
                   </div>
-                  <span class="muted sm">The CAM engine starts as soon as the documents are read.</span>
                 </div>
                 <div class="error" x-show="c.cam_prep?.state === 'failed'">
                   <span x-text="c.cam_prep?.step"></span>
@@ -872,7 +929,8 @@
             </section>
 
             <!-- data sources: acquisition agents, API first, documents where an API is not connected -->
-            <section class="card" id="sec-src" x-show="c.acquisition && c.acquisition.state !== 'pending'" :class="{focus: c.can_sources && c.cam_prep?.state === 'needs_data'}">
+            <section class="card" id="sec-src" x-show="c.acquisition && c.acquisition.state !== 'pending'" :class="{focus: c.can_sources && c.cam_prep?.state === 'needs_data', 'drop-on': dropOn}"
+                     @dragover.prevent="c.can_sources && (dropOn = true)" @dragleave.self="dropOn = false" @drop.prevent="dropOn = false; c.can_sources && autoUpload($event.dataTransfer.files)">
               <div class="card-h">
                 <h3><span x-html="icon('layers')"></span> Data Sources</h3>
                 <span class="tag" :class="srcTag().cls" x-text="srcTag().text"></span>
@@ -885,20 +943,34 @@
                 <span class="muted sm" x-show="c.acquisition?.ms" x-text="'Full run ' + ((c.acquisition?.ms || 0) / 1000).toFixed(1) + 's · ' + (c.acquisition?.max_concurrency || 0) + ' agents in parallel' + (c.acquisition?.runs > 1 ? ' · last update: ' + (c.acquisition?.last_agents || []).join(', ') + ' (' + ((c.acquisition?.last_ms || 0) / 1000).toFixed(1) + 's)' : '')"></span>
                 <button class="btn ghost sm" x-show="c.can_sources" @click="refreshSources()" :disabled="busy || c.acquisition?.state === 'running'"><span x-html="icon('refresh')"></span> Re-run agents</button>
               </div>
+              <!-- drop all the borrower's documents at once: each is sorted to its source -->
+              <label class="dropzone" x-show="c.can_sources" :class="{busy: busy}">
+                <span x-html="icon('upload', 18)"></span>
+                <span><b>Drop the borrower’s documents here</b>, or <u>choose files</u> — each PDF is sorted to its source automatically.</span>
+                <input type="file" accept="application/pdf" multiple hidden @change="autoUpload($event.target.files); $event.target.value = ''">
+              </label>
               <div class="test-pack" x-show="c.test_pack && (c.test_pack.loaded || (c.acquisition?.state === 'done' && c.acquisition?.counts?.needed))">
                 <span x-html="icon('doc')"></span>
                 <span x-show="!c.test_pack?.loaded">UAT test pack available for <b x-text="c.test_pack?.name"></b>: <span x-text="c.test_pack?.documents"></span> documents (real annual reports and rating rationale, demo MCA, KYC, bureau, bank and GST documents).</span>
                 <span x-show="c.test_pack?.loaded">UAT test pack for <b x-text="c.test_pack?.name"></b> loaded by <span x-text="c.test_pack?.loaded?.by"></span>; its documents are filed under each source below.</span>
                 <button class="btn sm" :class="c.test_pack?.loaded ? 'ghost' : 'primary'" @click="loadTestPack()" :disabled="busy || c.acquisition?.state === 'running'" x-text="c.test_pack?.loaded ? 'Load again' : 'Load test pack'"></button>
               </div>
-              <div class="agents">
-                <template x-for="g in c.acquisition?.groups || []" :key="g.agent">
+              <div class="src-filter" x-show="srcNeeds().length && srcNeeds().length < srcAll().length">
+                <span x-text="srcAll().length - srcNeeds().length + ' of ' + srcAll().length + ' sources are in. ' + (srcShowAll ? 'Showing all.' : 'Showing the ' + srcNeeds().length + ' that need you.')"></span>
+                <button class="linkbtn" @click="srcShowAll = !srcShowAll" x-text="srcShowAll ? 'Show only what needs me' : 'Show all ' + srcAll().length"></button>
+              </div>
+              <div class="src-filter ok" x-show="!srcNeeds().length && srcAll().length && !srcShowAll">
+                <span x-html="icon('check', 14)"></span><span x-text="'All ' + srcAll().length + ' sources are in.'"></span>
+                <button class="linkbtn" @click="srcShowAll = true">Show them</button>
+              </div>
+              <div class="agents" x-show="srcShowAll || srcNeeds().length">
+                <template x-for="g in (c.acquisition?.groups || []).filter(g => srcShowAll || g.sources.some(x => srcNeedsMe(x)))" :key="g.agent">
                   <div class="agent" :class="'ag-' + (g.lane.status || 'waiting')">
                     <div class="ag-h">
                       <strong x-text="g.label"></strong>
                       <span class="tag sm" :class="stepClass(g.lane.status === 'done' ? 'done' : g.lane.status)" x-text="{running: 'Working', done: 'Done' + (g.lane.ms ? ' · ' + (g.lane.ms / 1000).toFixed(1) + 's' : ''), failed: 'Failed', kept: 'Unchanged', waiting: 'Queued'}[g.lane.status || 'waiting']"></span>
                     </div>
-                    <template x-for="s in g.sources" :key="s.id">
+                    <template x-for="s in g.sources.filter(x => srcShowAll || srcNeedsMe(x))" :key="s.id">
                       <div class="src" :class="'ss-' + s.status">
                         <div class="src-top">
                           <span class="src-l" x-text="s.label"></span>
@@ -1011,7 +1083,7 @@
               </table></div>
             </section>
 
-            <section class="card" x-show="c.drawdown">
+            <section class="card" id="sec-dd" x-show="c.drawdown">
               <div class="card-h"><h3><span x-html="icon('arrow')"></span> Disbursement Request</h3>
                 <span class="muted sm" x-text="c.drawdown ? 'Prepared by ' + c.drawdown.prepared_by + (c.drawdown.edited_by ? ' · edited by ' + c.drawdown.edited_by : '') : ''"></span></div>
               <template x-if="c.drawdown && c.is_mine && c.stage === 'cad'">
@@ -1052,7 +1124,9 @@
                   </template>
                 </tbody>
               </table></div>
-              <div class="empty" x-show="!timeline.length">Loading the activity log…</div>
+              <div class="empty" x-show="timelineState === 'loading' && !timeline.length">Loading the activity log…</div>
+              <div class="empty" x-show="timelineState === 'error'">Couldn’t load the activity log. <button class="linkbtn" @click="loadTimeline()">Try again</button></div>
+              <div class="empty" x-show="!timelineState && !timeline.length">No activity on this proposal yet.</div>
             </section>
           </div>
           </template>
@@ -1064,10 +1138,12 @@
         <aside class="copilot" :class="{open: chatOpen}">
           <div class="cp-head">
             <span class="cp-ic" x-html="icon('spark', 18)"></span>
-            <div><strong>Credit Copilot</strong><span>AI assistant · answers from this proposal’s record</span></div>
-            <button class="icon-btn only-m" @click="chatOpen = false"><span x-html="icon('x')"></span></button>
+            <div><strong>Credit Copilot</strong><span>This proposal’s record, and how to use the app</span></div>
+            <button class="cp-clear" @click="clearChat()" x-show="c && (c.chat || []).length > chatCleared()" title="Clear the conversation from this panel (the proposal’s audit trail keeps it)">Clear chat</button>
+            <button class="icon-btn" @click="chatOpen = false" title="Close Copilot"><span x-html="icon('x')"></span></button>
           </div>
           <div class="cp-log" id="chat-log">
+            <button class="cp-earlier" x-show="chatCleared() > 0" @click="showEarlier()">Show earlier messages</button>
             <template x-for="(it, ii) in chatItems()" :key="it.key">
               <div>
                 <template x-if="it.group">
@@ -1087,14 +1163,17 @@
                     <template x-if="mineMsg(m) && !(c.ask && c.ask.msg === m.id)">
                       <div class="msg" :class="[m.from, m.kind]">
                         <div class="who" x-text="m.from === 'user' ? m.name : 'Credit Copilot'"></div>
-                        <div class="bubble" x-html="md(m.text)"></div>
+                        <div class="bubble split"><div class="md-part" x-html="md(stepsSplit(m.text)[0])"></div><template x-if="stepsSplit(m.text)[1]"><div><div class="md-part steps-more" x-show="expandedMsg['s' + m.id]" x-html="md(stepsSplit(m.text)[1])"></div><button class="linkbtn steps-tg" @click="expandedMsg['s' + m.id] = !expandedMsg['s' + m.id]" x-text="expandedMsg['s' + m.id] ? 'Hide steps' : 'Show steps'"></button></div></template></div>
                         <div class="msg-docs" x-show="(m.docs || []).length">
                           <template x-for="(d, di) in m.docs || []" :key="di">
                             <div><a :href="link('/conditions/' + d.condition + '/document/' + d.index)" target="_blank" x-text="d.name"></a>
                               <span class="tag tg-grey" x-show="d.demo">DEMO</span> <span class="muted" x-text="d.label"></span></div>
                           </template>
                         </div>
-                        <div class="msg-acts" x-show="m.goto"><button class="btn sm ghost" @click="goToTarget(m.goto)" x-text="m.goto?.label"></button></div>
+                        <div class="msg-acts" x-show="m.goto || (m.offer && c.is_mine && c.status === 'open')">
+                          <label class="btn sm primary" x-show="m.offer === 'upload' && c.can_sources"><span x-html="icon('upload')"></span> Upload documents<input type="file" accept="application/pdf" multiple hidden @change="autoUpload($event.target.files); $event.target.value = ''"></label>
+                          <button class="btn sm primary" x-show="m.offer === 'generate' && c.can_generate && c.cam.state !== 'running'" @click="generate()" :disabled="busy"><span x-html="icon('spark')"></span> Generate CAM</button>
+                          <button class="btn sm ghost" x-show="m.goto" @click="goToTarget(m.goto)" x-text="m.goto?.label"></button></div>
                         <div class="msg-acts" x-show="(m.actions || []).length && c.is_mine && c.status === 'open'">
                           <template x-for="(x, xi) in (m.actions || []).filter(x => allowed(x))" :key="xi">
                             <button class="btn sm" :class="(x.kind === 'approve' || x.kind === 'reduce_amount') ? 'primary' : x.kind === 'reject' ? 'danger' : 'ghost'" @click="doAction(x, (c.against || []).find(a => a.id === x.challenge) || null)" x-text="x.label"></button>
@@ -1110,8 +1189,8 @@
           </div>
           <!-- the pending question stays pinned until it is answered -->
           <div class="cp-ask" x-show="c.ask">
-            <div class="ask-l">Action required</div>
-            <div class="ask-t" x-html="md(c.ask?.text)"></div>
+            <div class="ask-l">Copilot needs</div>
+            <div class="ask-t" :class="{clamp: !askMore}" x-html="md(c.ask?.text)" @click="askMore = !askMore" :title="askMore ? '' : 'Show all'"></div>
             <div class="ask-q">
               <template x-for="(qr, qi) in c.ask?.quick || []" :key="qi">
                 <button class="btn sm" :class="qr.startsWith('Yes') || qr === 'Concur' || qr === c.ask?.suggested ? 'primary' : 'ghost'" @click="send(qr)">
@@ -1124,20 +1203,28 @@
               <template x-for="(qr, qi) in c.ask?.secondary || []" :key="qi"><button class="linkbtn" @click="send(qr)" x-text="'Skip — ' + qr.toLowerCase()"></button></template>
             </div>
           </div>
-          <div class="cp-sugg" x-show="(c.suggestions || []).length">
-            <template x-for="(s, si) in c.suggestions" :key="si"><button class="chip" @click="send(s)" x-text="s"></button></template>
+          <div class="cp-sugg" x-show="(c.suggestions || []).length || (c.help_suggestions || []).length">
+            <template x-for="(s, si) in (c.suggestions || []).concat(c.help_suggestions || [])" :key="si"><button class="chip" @click="send(s)" x-text="s"></button></template>
           </div>
           <form class="cp-input" @submit.prevent="send()">
-            <input class="input" x-model="chatText" :placeholder="c.ask?.hint || (c.ask ? 'Reply, or ask about this proposal' : 'Ask about this proposal, or e.g. “change EBITDA to 35900 because …”')">
+            <input class="input" x-model="chatText" :placeholder="c.ask?.hint || (c.ask ? 'Reply, or ask about this proposal' : 'Ask about this proposal, or how to do something')">
             <button class="btn primary" :disabled="chatBusy || !chatText.trim()">Send</button>
           </form>
         </aside>
-        <button class="cp-fab only-m" x-show="!chatOpen" @click="chatOpen = true; $nextTick(() => scrollChat())"><span x-html="icon('chat', 18)"></span> Copilot<i x-show="c.ask"></i></button>
 
         <!-- action bar -->
-        <footer class="actionbar" x-show="c.actions.length">
+        <footer class="actionbar" data-tour="actionbar" x-show="c.actions.length">
           <div class="blockers">
-            <template x-for="(b, i) in (c.actions.find(a => a.id === 'approve') || {}).blockers || []" :key="i"><span><span x-html="icon('alert', 13)"></span> <span x-text="b"></span></span></template>
+            <!-- each blocker is a link to where it is cleared; long lists are shortened (the full text is on hover) -->
+            <template x-for="(b, i) in blockerList()" :key="i">
+              <div class="blk-row" x-show="i < 3 || blkAll">
+              <button type="button" class="blk" @click="blkGo(b)" :title="b.full" :class="{'no-go': !b.target}">
+                <span x-html="icon('alert', 13)"></span><span class="blk-t" x-text="b.text"></span><span class="blk-go" x-show="b.target" x-text="b.goLabel"></span>
+              </button>
+              <button type="button" class="blk-ask" @click="askBlocker(b)" title="Ask Copilot what this means and how to clear it"><span x-html="icon('spark', 12)"></span> Ask Copilot</button>
+              </div>
+            </template>
+            <button type="button" class="blk-more" x-show="blockerList().length > 3" @click="blkAll = !blkAll" x-text="blkAll ? 'Show fewer' : '+ ' + (blockerList().length - 3) + ' more'"></button>
             <span class="just" x-show="approveAct().justify?.length && !approveAct().blockers?.length">
               <span x-html="icon('alert', 13)"></span> <span x-text="'Proceeding needs a written justification: ' + (approveAct().justify || []).join('; ')"></span></span>
           </div>
@@ -1156,7 +1243,10 @@
         <div class="page-head">
           <div><div class="eyebrow">Analytics · Evidence</div><h1>Back-test</h1>
             <p class="muted sub-head">The CAM engine on past proposals, as they stood when they were assessed (no later figures, reports or bureau data), against what happened to the account afterwards.</p></div>
-          <button class="btn primary" @click="runBacktest()" :disabled="bt?.running || busy"><span x-html="icon('refresh')"></span> <span x-text="bt?.running ? 'Running…' : 'Run back-test'"></span></button>
+          <div class="ph-right">
+            <button class="btn primary" @click="runBacktest()" :disabled="bt?.running || busy"><span x-html="icon('refresh')"></span> <span x-text="bt?.running ? 'Running…' : 'Run back-test'"></span></button>
+            <button class="cp-dock" data-tour="copilot" :class="{on: chatOpen}" @click="chatOpen ? (chatOpen = false) : openCopilot()" :title="chatOpen ? 'Close Credit Copilot' : 'Credit Copilot — ask about this proposal or how to use the app'"><span x-html="icon('spark', 16)"></span><span class="cp-dock-t">Copilot</span><i x-show="page === 'case' && c && c.ask && c.is_mine"></i></button>
+          </div>
         </div>
         <div class="banner warn" x-show="bt?.label" x-text="bt?.label"></div>
         <section class="card" x-show="bt?.running">
@@ -1218,7 +1308,10 @@
         <div class="page-head">
           <div><div class="eyebrow">Analytics · Outcomes</div><h1>TAT &amp; Productivity</h1>
             <p class="muted sub-head">What happened to the proposals, how fast, with how much manual effort — measured from each proposal’s event log.</p></div>
-          <button class="btn ghost sm" @click="openReport()"><span x-html="icon('refresh')"></span> Refresh</button>
+          <div class="ph-right">
+            <button class="btn ghost sm" @click="openReport()"><span x-html="icon('refresh')"></span> Refresh</button>
+            <button class="cp-dock" data-tour="copilot" :class="{on: chatOpen}" @click="chatOpen ? (chatOpen = false) : openCopilot()" :title="chatOpen ? 'Close Credit Copilot' : 'Credit Copilot — ask about this proposal or how to use the app'"><span x-html="icon('spark', 16)"></span><span class="cp-dock-t">Copilot</span><i x-show="page === 'case' && c && c.ask && c.is_mine"></i></button>
+          </div>
         </div>
 
         <section class="kpis hero four">
@@ -1349,6 +1442,34 @@
           </table></div>
         </details>
       </main>
+
+      <!-- Credit Copilot away from a proposal: the help guide (on a proposal it is the panel inside the case) -->
+      <aside class="copilot global" :class="{open: chatOpen}" x-show="chatOpen && page !== 'case'" x-transition.opacity>
+        <div class="cp-head">
+          <span class="cp-ic" x-html="icon('spark', 18)"></span>
+          <div><strong>Credit Copilot</strong><span>Help guide · ask how to do anything in the app</span></div>
+          <button class="cp-clear" @click="clearChat()" x-show="help.msgs.length" title="Clear this conversation">Clear chat</button>
+          <button class="icon-btn" @click="chatOpen = false" title="Close Copilot"><span x-html="icon('x')"></span></button>
+        </div>
+        <div class="cp-log" id="help-log">
+          <div class="msg agent" x-show="help.intro"><div class="who">Credit Copilot</div><div class="bubble" x-html="md(help.intro)"></div></div>
+          <template x-for="(m, i) in help.msgs" :key="'h' + i">
+            <div class="msg" :class="[m.from, m.from === 'agent' ? 'answer' : '']">
+              <div class="who" x-text="m.from === 'user' ? session.user.name : 'Credit Copilot'"></div>
+              <div class="bubble" x-html="md(m.text)"></div>
+            </div>
+          </template>
+          <div class="msg agent" x-show="help.busy"><div class="bubble typing"><i></i><i></i><i></i></div></div>
+        </div>
+        <div class="cp-sugg">
+          <button class="chip chip-tour" @click="startTour()"><span x-html="icon('spark', 12)"></span> Take the one-minute tour</button>
+          <template x-for="(s, si) in help.sugg" :key="si"><button class="chip" @click="sendHelp(s)" x-text="s"></button></template>
+        </div>
+        <form class="cp-input" @submit.prevent="sendHelp()">
+          <input class="input" x-model="help.text" placeholder="e.g. How do I start a proposal?">
+          <button class="btn primary" :disabled="help.busy || !help.text.trim()">Send</button>
+        </form>
+      </aside>
     </div>
   </div>
   </template>
@@ -1361,24 +1482,35 @@
         <button :class="{on: nc.mode === 'borrower'}" @click="nc.mode = 'borrower'">Existing borrower</button>
         <button :class="{on: nc.mode === 'prospect'}" @click="nc.mode = 'prospect'">New-to-bank prospect</button>
       </div>
-      <!-- existing borrower: three linked dropdowns (round 8) — sector narrows the list; name and CIN pick the same borrower -->
+      <!-- existing borrower: sector narrows the list; one search box finds the borrower by name or CIN as you type.
+           A borrower with a proposal in progress opens that proposal instead of starting a second one. -->
       <div x-show="nc.mode === 'borrower'">
-        <div class="form3">
+        <div class="form3 bs-form">
           <label>Sector
-            <select class="input" x-model="nc.bsector" @change="if (nc.entity_id && !sectorBorrowers().some(b => b.entity_id === nc.entity_id)) nc.entity_id = ''">
+            <select class="input" x-model="nc.bsector" @change="if (nc.entity_id && !sectorBorrowers().some(b => b.entity_id === nc.entity_id)) { nc.entity_id = ''; nc.search = ''; }">
               <option value="">All sectors</option>
               <template x-for="s in borrowerSectors()" :key="s"><option :value="s" x-text="sectorLabel(s) + ' (' + borrowers.filter(b => b.sector === s).length + ')'"></option></template>
             </select></label>
-          <label>Borrower name
-            <select class="input" x-model="nc.entity_id" @change="pickById(nc.entity_id)">
-              <option value="" x-text="'Choose a borrower (' + sectorBorrowers().length + ')'"></option>
-              <template x-for="b in sectorBorrowers()" :key="'n' + b.entity_id"><option :value="b.entity_id" :disabled="!!b.open_case" x-text="b.company_name + (b.prospect ? ' · new-to-bank' : '') + (b.open_case ? ' — proposal in progress' : '')"></option></template>
-            </select></label>
-          <label>CIN
-            <select class="input mono" x-model="nc.entity_id" @change="pickById(nc.entity_id)">
-              <option value="">Choose by CIN</option>
-              <template x-for="b in sectorBorrowers().slice().sort((x, y) => (x.cin || x.entity_id).localeCompare(y.cin || y.entity_id))" :key="'c' + b.entity_id"><option :value="b.entity_id" :disabled="!!b.open_case" x-text="(b.cin || '(no CIN) ' + b.entity_id)"></option></template>
-            </select></label>
+          <div class="bs span2" @click.outside="nc.listOpen = false">
+            <label for="nc-bs">Borrower — name or CIN</label>
+            <input id="nc-bs" class="input" type="search" autocomplete="off" role="combobox" aria-controls="nc-bs-list" :aria-expanded="nc.listOpen"
+                   :placeholder="'Type to search ' + sectorBorrowers().length + ' borrowers'"
+                   x-model="nc.search" @input="bsTyped()" @focus="nc.listOpen = true" @click="nc.listOpen = true"
+                   @keydown.down.prevent="bsMove(1)" @keydown.up.prevent="bsMove(-1)" @keydown.enter.prevent="bsEnter()"
+                   @keydown.escape="if (nc.listOpen) { nc.listOpen = false; $event.stopPropagation(); }">
+            <ul class="bs-list" id="nc-bs-list" role="listbox" x-show="nc.listOpen">
+              <template x-for="(b, i) in bsHits()" :key="'bs' + b.entity_id">
+                <li role="option" :aria-selected="b.entity_id === nc.entity_id" :class="{hi: i === nc.hi, inprog: !!b.open_case}" @mouseenter="nc.hi = i" @click="bsPick(b)">
+                  <span class="bs-name" x-text="b.company_name"></span>
+                  <span class="bs-meta mono" x-text="b.cin || b.entity_id"></span>
+                  <span class="bs-meta" x-text="sectorLabel(b.sector) + (b.prospect ? ' · new-to-bank' : '')"></span>
+                  <em x-show="b.open_case" x-text="'Proposal ' + b.open_case + ' in progress — open it'"></em>
+                </li>
+              </template>
+              <li class="bs-empty" x-show="!bsHits().length">No borrower matches. For a company new to the bank, use <b>New-to-bank prospect</b>.</li>
+              <li class="bs-empty" x-show="!nc.search.trim() && sectorBorrowers().length > 50">Showing the first 50 — type to narrow.</li>
+            </ul>
+          </div>
         </div>
         <div class="pick-sum" x-show="pickedBorrower()">
           <strong x-text="pickedBorrower()?.company_name"></strong>
@@ -1387,7 +1519,7 @@
       </div>
       <div class="form2" x-show="nc.mode === 'prospect'">
         <label>Registered name<input class="input" x-model="nc.name"></label>
-        <label>Sector<select class="input" x-model="nc.sector"><template x-for="s in sectors"><option :value="s" x-text="s.replace('_', ' ')"></option></template></select></label>
+        <label>Sector<select class="input" x-model="nc.sector"><template x-for="s in sectors"><option :value="s" x-text="sectorLabel(s)"></option></template></select></label>
         <label>CIN<input class="input mono" x-model="nc.cin"></label>
         <label>PAN<input class="input mono" x-model="nc.pan"></label>
         <p class="muted sm span2">Nothing runs yet. When you choose Generate CAM, the data acquisition agents first fetch what the connected APIs provide (LEI, sanctions, adverse media; MCA when Probe42 is configured) and ask for the documents where an API is not connected; then the CAM engine writes the CAM. CIN and PAN are optional — the Identity agent resolves them.</p>
@@ -1463,7 +1595,30 @@
     </div>
   </div>
 
-  <div class="toast" :class="toast?.kind" x-show="toast" x-transition x-text="toast?.text"></div>
+  <!-- the one-minute tour: a spotlight on one part of the screen at a time; Esc or Skip ends it -->
+  <div class="tour" x-show="tour.on" @keydown.escape.window="tour.on && endTour()">
+    <div class="tour-spot" :style="tour.spot"></div>
+    <div class="tour-card" :style="tour.cardPos" role="dialog" aria-live="polite">
+      <div class="tour-k"><span x-html="icon('spark', 13)"></span> <span x-text="'Tour · ' + (tour.i + 1) + ' of ' + tour.steps.length"></span></div>
+      <strong x-text="tourStep().title"></strong>
+      <p x-html="md(tourStep().text)"></p>
+      <div class="tour-btns">
+        <button class="btn ghost sm" @click="endTour()">Skip tour</button>
+        <span style="flex:1"></span>
+        <button class="btn ghost sm" x-show="tour.i > 0" @click="tourMove(-1)">Back</button>
+        <button class="btn primary sm" @click="tourMove(1)" x-text="tourStep().next || (tour.i === tour.steps.length - 1 ? 'Done' : 'Next')"></button>
+      </div>
+    </div>
+  </div>
+  <div class="tour-offer" x-show="tourOffer && !tour.on" x-transition>
+    <span class="cp-ic" x-html="icon('spark', 16)"></span>
+    <div><strong>New to the LOS?</strong><span>Take a one-minute tour of your screens.</span></div>
+    <button class="btn primary sm" @click="startTour()">Start tour</button>
+    <button class="btn ghost sm" @click="dismissTourOffer()">Not now</button>
+  </div>
+  <!-- a progress poll lost the server: it keeps retrying; this goes (with a "Reconnected" toast) when it is back -->
+  <div class="netbar" x-show="offline && session" x-transition role="status" aria-live="polite"><span class="netbar-dot"></span> Lost connection to the server — retrying… Your work is saved.</div>
+  <div class="toast" :class="toast?.kind" x-show="toast" x-transition role="status" aria-live="polite"><span class="toast-ic" x-html="icon(toast?.kind === 'error' ? 'alert' : 'check', 15)"></span><span x-text="toast?.text"></span><button class="toast-act" x-show="toast?.action" @click="const a = toast.action; toast = null; a.fn()" x-text="toast?.action?.label"></button></div>
   <div class="busy-bar" x-show="busy"></div>
 </div>
 <script src="/static/js/flow/flow.js"></script>

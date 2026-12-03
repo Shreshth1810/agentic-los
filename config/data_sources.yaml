@@ -119,7 +119,8 @@ sources:
     provider: "Account Aggregator (Sahamati)"
     mode: inactive
     inactive_reason: "Account Aggregator FIU integration is not connected"
-    upload: {category: banking, ask: "six months' statements of the main operating account"}
+    upload: {category: banking, multiple: true,
+             ask: "six months' statements of each operating account (any bank's PDF, or a statement-analysis report)"}
 
   - id: gst
     agent: credit
@@ -127,7 +128,8 @@ sources:
     provider: "GST Suvidha Provider (GSP)"
     mode: inactive
     inactive_reason: "GSP API is not connected"
-    upload: {category: gst, ask: "the GST returns summary (GSTR-3B / GSTR-1) for the last financial year"}
+    upload: {category: gst, multiple: true,
+             ask: "the GSTR-3B returns for the last financial year (portal PDFs, one per month, or a summary)"}
 
   - id: kyc
     agent: compliance
@@ -152,6 +154,8 @@ sources:
     mode: inactive
     inactive_reason: "Regulatory-list feeds are not connected (bank access via CIC / RBI only)"
     demo_file: true
+    # without a feed or a demo file, the RM uploads the search report (otherwise a new prospect could never clear it)
+    upload: {category: registries, ask: "the regulatory-list search report (CIC wilful defaulter, RBI defaulter list, RBI CFMC fraud registry, suit-filed accounts and NCLT)"}
 
   - id: rating
     agent: market

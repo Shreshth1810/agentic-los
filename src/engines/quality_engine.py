@@ -224,15 +224,19 @@ _MON = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "j
 def _months(period: str) -> Optional[int]:
     """How many months a conduct record covers: 'Apr 2026 – Sep 2026' → 6, 'Q1 FY26' → 3, 'FY2025' → 12."""
     p = str(period or "")
+    d = re.findall(r"\b\d{1,2}[/-](\d{1,2})[/-](\d{4})\b", p)       # "01/04/2026 to 30/09/2026" (a statement's period)
+    if len(d) >= 2:
+        (m1, y1), (m2, y2) = d[0], d[-1]
+        return (int(y2) - int(y1)) * 12 + int(m2) - int(m1) + 1
     m = re.findall(r"([A-Za-z]{3})[a-z]*[\s\-']+(\d{2,4})", p)
     if len(m) >= 2:
         (a, y1), (b, y2) = m[0], m[-1]
         if a.lower()[:3] in _MON and b.lower()[:3] in _MON:
             y1, y2 = int(y1[-2:]), int(y2[-2:])
             return (y2 - y1) * 12 + _MON[b.lower()[:3]] - _MON[a.lower()[:3]] + 1
-    if re.search(r"\bQ[1-4]\b", p, re.I):
+    if re.search(r"(?<![A-Za-z0-9])Q[1-4](?![0-9])", p, re.I):
         return 3
-    if re.search(r"\bH[12]\b", p, re.I):
+    if re.search(r"(?<![A-Za-z0-9])H[12](?![0-9])", p, re.I):
         return 6
     if re.search(r"FY\s?\d{2,4}", p, re.I):
         return 12
@@ -254,7 +258,11 @@ def revenue_truth(company_data: dict, financials: dict) -> dict:
         checks.append({"source": "GST returns", "value_cr": t, "basis": f"aggregate turnover FY{year}",
                        "gap_pct": round(gap * 100, 1), "status": "good" if gap <= 0.10 else "warn" if gap <= 0.25 else "bad"})
     credits, months = 0.0, 0
-    for c in company_data.get("conduct") or []:
+    st = company_data.get("statement_credits") or {}
+    if st.get("months") and st.get("credits_cr"):
+        # the borrower's statements across its banks: our own account's conduct is only our share of its banking
+        credits, months = float(st["credits_cr"]), int(st["months"])
+    for c in [] if months else company_data.get("conduct") or []:
         m = _months(getattr(c, "period", ""))
         if m and getattr(c, "credit_turnover_cr", None):
             credits += float(c.credit_turnover_cr)
@@ -273,15 +281,21 @@ def revenue_truth(company_data: dict, financials: dict) -> dict:
             gap = abs(v - rev) / rev
             checks.append({"source": label, "value_cr": v, "basis": f"same period ({period})",
                            "gap_pct": round(gap * 100, 1), "status": "good" if gap <= 0.05 else "warn" if gap <= 0.15 else "bad"})
+    # documents on file that could not be read are named: a check not done is not a check passed
+    not_read = list(company_data.get("statements_unread") or [])
     if not checks:
         return {"available": True, "period": period, "audited_cr": rev, "score": None, "status": "na",
-                "checks": [], "summary": "Not verifiable: no independent source (GST, bank statements) on record"}
+                "checks": [], "not_read": not_read,
+                "summary": "Not verifiable: no independent source (GST, bank statements) "
+                           + ("could be read — not read: " + "; ".join(not_read) if not_read else "on record")}
     pen = sum({"bad": 40, "warn": 15}.get(c["status"], 0) for c in checks)
     score = max(0, 100 - pen)
     agree = sum(1 for c in checks if c["status"] == "good")
     return {"available": True, "period": period, "audited_cr": rev, "score": score,
             "status": "bad" if score < 60 else "warn" if score < 85 else "good", "checks": checks,
-            "summary": f"{agree} of {len(checks)} independent source(s) agree with audited revenue {_cr(rev)}"}
+            "not_read": not_read,
+            "summary": f"{agree} of {len(checks)} independent source(s) agree with audited revenue {_cr(rev)}"
+                       + (f" (not read: {'; '.join(not_read)})" if not_read else "")}
 
 
 # ── D3: early-warning indicators at origination ─────────────────────────────

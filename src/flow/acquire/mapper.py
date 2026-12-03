@@ -124,6 +124,10 @@ def apply(company: dict, records: dict, statements: list[dict], facility: dict) 
             limit_utilization_pct=float(bank.get("avg_utilisation_pct") or 0.0), overdue_instances=0,
             max_overdue_days=0)]
         applied["conduct"] = [bank.get("period")]
+        # the statements read (every account uploaded): the revenue check counts their months, not the period text
+        company["statement_credits"] = {"credits_cr": bank["total_credits_cr"], "months": len(m),
+                                        "period": f"{m[0]['month']} – {m[-1]['month']}",
+                                        "document": ", ".join(bank.get("documents") or [bank.get("document") or ""])}
 
     rating = (records.get("rating") or {}).get("payload") or {}
     signals = [s for s in (company.get("market_signals") or []) if getattr(s, "source_name", "") not in

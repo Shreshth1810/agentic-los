@@ -54,6 +54,50 @@ def _b64_images(images) -> list[tuple[str, str]]:
     return out
 
 
+# ─── Unavailable AI: fail fast ────────────────────────────────────────────────
+# Without credentials (no API key, no Google Cloud login), a bad key or an unreachable endpoint every call fails
+# the same way, and each failure can take seconds (credential discovery, connection timeouts). One CAM makes
+# dozens of calls — news screening, notes, narrative — so a run spent ~85 s failing before every fallback. After
+# one such failure the provider is marked down for a while and later calls fail at once with LLMUnavailableError,
+# which every caller already handles with its fallback. Rate limits and server errors (transient) never trip it.
+_DOWN_FOR_SECONDS = 300
+_down: dict[str, tuple[float, str]] = {}
+_UNAVAILABLE_NAMES = ("DefaultCredentialsError", "RefreshError", "AuthenticationError", "PermissionDenied",
+                      "Unauthenticated", "PermissionDeniedError", "APIConnectionError", "ConnectError",
+                      "ConnectionRefusedError")
+_UNAVAILABLE_TEXT = re.compile(r"default credentials|api key not valid|api_key_invalid|invalid api key|"
+                               r"incorrect api key|unauthenticated|permission denied|connection refused|"
+                               r"name or service not known|getaddrinfo failed", re.I)
+
+
+def _is_unavailable(error: Exception) -> bool:
+    """The AI cannot be reached at all (as opposed to a busy or failing endpoint, which is worth retrying)."""
+    if isinstance(error, LLMUnavailableError):
+        return False                      # raised by our own checks (e.g. no vision): about the request, not the AI
+    code = getattr(error, "code", None)
+    code = code if isinstance(code, int) else getattr(error, "status_code", None)
+    if isinstance(code, int) and code in (401, 403):
+        return True
+    return any(n in type(error).__name__ for n in _UNAVAILABLE_NAMES) or bool(_UNAVAILABLE_TEXT.search(str(error)))
+
+
+def mark_available(provider: str | None = None) -> None:
+    """Forget a provider marked down (all if None) — e.g. after the AI settings change."""
+    if provider is None:
+        _down.clear()
+    else:
+        _down.pop(provider, None)
+
+
+def unavailable_reason(provider: str) -> str | None:
+    """Why ``provider`` is marked down, or None if calls go through."""
+    until, why = _down.get(provider, (0.0, ""))
+    if until and time.monotonic() < until:
+        return why
+    _down.pop(provider, None)
+    return None
+
+
 class BaseLLMProvider(ABC):
     name: str = "base"
     # Attribute holding the model name (Azure uses its deployment, Gemini model_name).
@@ -73,11 +117,21 @@ class BaseLLMProvider(ABC):
 
         @functools.wraps(gen)
         def limited(self, *args, **kwargs):
-            sem = self._llm_semaphore
-            if sem is None:
-                return gen(self, *args, **kwargs)
-            with sem:
-                return gen(self, *args, **kwargs)
+            why = unavailable_reason(self.name)
+            if why:
+                raise LLMUnavailableError(f"{self.name} is unavailable ({why}); using the fallback")
+            try:
+                sem = self._llm_semaphore
+                if sem is None:
+                    return gen(self, *args, **kwargs)
+                with sem:
+                    return gen(self, *args, **kwargs)
+            except Exception as e:
+                if _is_unavailable(e) and not unavailable_reason(self.name):
+                    _down[self.name] = (time.monotonic() + _DOWN_FOR_SECONDS, f"{type(e).__name__}: {str(e)[:160]}")
+                    log.warning("%s is unavailable (%s: %s); AI calls skipped for %d s, fallbacks used",
+                                self.name, type(e).__name__, str(e)[:160], _DOWN_FOR_SECONDS)
+                raise
 
         limited._llm_limited = True
         cls.generate = limited

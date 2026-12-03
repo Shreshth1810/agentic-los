@@ -62,6 +62,26 @@ def test_a_pack_is_found_by_cin_or_by_name_and_filed_by_category(tmp_path):
     assert (out / "financials" / "annual_report_fy2026.pdf").exists()
 
 
+def test_missing_public_documents_are_downloaded_and_failures_named(tmp_path):
+    d = _pack(tmp_path)
+    (d / "public" / "annual_report_fy2026.pdf").unlink()
+    [p] = test_packs.packs(tmp_path)
+    assert test_packs.missing_public(p) == {"annual_report_fy2026.pdf": "https://x/a.pdf"}
+
+    class Client:
+        def __init__(self, body):
+            self.body = body
+
+        def get(self, url, **kw):
+            from src.flow.acquire.polite import Response
+            return Response(url, 200, self.body, "application/pdf", False, 0.0)
+
+    assert test_packs.fetch_public(p, Client(b"<html>blocked</html>")) == ([], {"annual_report_fy2026.pdf":
+                                                                             "not a PDF (HTTP 200)"})
+    assert test_packs.fetch_public(p, Client(b"%PDF-1.7 real")) == (["annual_report_fy2026.pdf"], {})
+    assert test_packs.missing_public(p) == {}
+
+
 def test_the_real_packs_are_all_recognised():
     from src.core.runtime_paths import PROJECT_ROOT
     cins = {p["cin"] for p in test_packs.packs(PROJECT_ROOT / "test-documents")}
@@ -79,6 +99,7 @@ def test_the_rm_loads_the_test_pack_into_a_prospect(svc, tmp_path, monkeypatch):
     started = []
     monkeypatch.setattr(svc, "documents_root", tmp_path)
     monkeypatch.setattr(svc, "_start_acquire", lambda case_id, only=None: started.append(case_id))
+    monkeypatch.setattr(test_packs, "missing_public", lambda pack: {})       # no download in a test
     svc.load_test_pack(cid, rm)
     assert started == [cid]
     assert (tmp_path / "INFY001" / "bureau" / "commercial_bureau_report.pdf").exists()

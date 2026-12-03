@@ -251,6 +251,8 @@ class Acquisition:
         if demo:
             return self._state(src, plan, "fetched", summary="Demo data · " + summarise(demo),
                                provenance=demo.get("provenance"), demo=True, api_error=api_error, _record=demo)
+        if docs and sid in readers.COMBINE:
+            return self._read_many(ctx, src, sid, docs, summarise, api_error)
         if docs:
             path = docs[-1]
             try:
@@ -268,6 +270,45 @@ class Acquisition:
             return self._state(src, plan, "awaiting_upload", api_error=api_error,
                                summary=f"Upload {src['upload'].get('ask')}")
         return self._state(src, plan, "failed" if api_error else "not_found", error=api_error)
+
+    def _read_many(self, ctx: dict, src: dict, sid: str, docs: list[Path], summarise: Callable,
+                   api_error: Optional[str]) -> dict:
+        """Several documents for one source (statements of each bank account, a GSTR-3B for each month) read as one
+        record. A document about another company, or one that cannot be read, is named, not silently dropped."""
+        plan, envs, notes, wrong = ctx["plan"], {}, [], []
+        for path in docs:                      # in code first: the AI model only for what code could not read
+            try:
+                env = readers.read_source_document(sid, path, None)
+            except Exception as e:
+                log.warning("Reading %s failed", path, exc_info=True)
+                notes.append(f"{path.name} could not be read: {e}")
+                continue
+            why = self._belongs(ctx, env)
+            if why:
+                wrong.append(f"{path.name}: {why}")
+                continue
+            envs[path] = env
+        if ctx.get("llm") and envs:
+            unread = set(readers.COMBINE[sid]([e["payload"] for e in envs.values()]).get("unread") or [])
+            for path in [p for p in envs if p.name in unread]:
+                try:
+                    env = readers.read_source_document(sid, path, ctx["llm"])
+                    if not self._belongs(ctx, env):
+                        envs[path] = env
+                except Exception:
+                    log.warning("AI reading of %s failed", path, exc_info=True)
+        envs = list(envs.values())
+        names = [p.name for p in docs]
+        if not envs:
+            return self._state(src, plan, "rejected" if wrong else "failed", error="; ".join(wrong + notes),
+                               documents=names)
+        env = {**envs[0], "payload": readers.COMBINE[sid]([e["payload"] for e in envs])}
+        env["payload"]["unread"] = (env["payload"].get("unread") or []) + [n.split(":")[0] for n in notes]
+        if wrong:
+            env["payload"]["not_this_borrower"] = wrong
+        return self._state(src, plan, "read", summary=summarise(env), provenance=env.get("provenance"),
+                           documents=names, api_error=api_error, _record=env,
+                           error="; ".join(wrong + notes) or None)
 
     def _demo(self, ctx: dict, src: dict) -> Optional[dict]:
         """The borrower's demo record for a source whose API is not connected (fix list E5), or None."""
@@ -352,14 +393,25 @@ class Acquisition:
 
         def bank(e):
             p = e["payload"]
-            return (f"{p.get('bank') or 'Bank'} · {len(p.get('months') or [])} months · credits "
-                    f"{_cr(p.get('total_credits_cr'))} · {p.get('returns', 0)} return(s)")
+            unread = [d for d in p.get("unread") or [] if d]
+            if not p.get("months"):
+                return ("Monthly credits could not be read from " + (", ".join(unread) or "the statement")
+                        + " — the revenue check on bank credits is not done. Upload a text PDF from the bank, or the "
+                          "statement-analysis report")
+            return (f"{p.get('bank') or 'Bank'} · {len(p['months'])} months · credits "
+                    f"{_cr(p.get('total_credits_cr'))} · {p.get('returns', 0)} return(s)"
+                    + (f" · not read: {', '.join(unread)}" if unread else ""))
 
         def gst(e):
             p = e["payload"]
-            t = sorted(k for k in p if k.startswith("aggregate_turnover_fy"))
+            t = sorted(k for k in p if k.startswith("aggregate_turnover_fy") and p[k])
+            part = p.get("turnover_part_year_months") or {}
+            unread = [d for d in p.get("unread") or [] if d]
             return (f"GSTIN {p.get('gstin') or '—'} · " + (f"FY{t[-1][21:25]} turnover {_cr(p[t[-1]])} · " if t else "")
-                    + (p.get("filing_detail") or p.get("filing_status") or ""))
+                    + (p.get("filing_detail") or p.get("filing_status") or "")
+                    + "".join(f" · returns for {n} of 12 months of FY{k[2:]} (turnover needs all 12)"
+                              for k, n in sorted(part.items()))
+                    + (f" · not read: {', '.join(unread)}" if unread else ""))
         return {"sources": {"bureau": self._api_or_docs(ctx, "bureau", None, bureau),
                             "bank_statements": self._api_or_docs(ctx, "bank_statements", None, bank),
                             "gst": self._api_or_docs(ctx, "gst", None, gst)}}
@@ -555,8 +607,18 @@ def verify(ctx: dict, states: dict, records: dict, statements: list[dict]) -> li
                     "pass" if gap <= 0.10 else ("warn" if gap <= 0.25 else "fail"),
                     f"{latest['period']}: GST {_cr(t)} vs revenue {_cr(rev)} ({gap:.1%} apart)", ["gst", "financials"])
             else:
-                add("gst_vs_revenue", "GST turnover vs reported revenue", "pending",
-                    f"The GST record has no turnover for {latest['period']}", ["gst"])
+                part = (gst.get("turnover_part_year_months") or {}).get(f"fy{y}")
+                unread = [d for d in gst.get("unread") or [] if d]
+                add("gst_vs_revenue", "GST turnover vs reported revenue", "warn" if part or unread else "pending",
+                    (f"Not checked: GST returns for {part} of 12 months of {latest['period']} are on file — upload the "
+                     "rest" if part else
+                     f"Not checked: no GST turnover could be read from {', '.join(unread)}" if unread else
+                     f"The GST record has no turnover for {latest['period']}"), ["gst"])
+        if bank and not bank.get("months") and rev:
+            unread = [d for d in bank.get("unread") or [] if d]
+            add("bank_vs_revenue", "Bank credits vs revenue", "warn",
+                "Not checked: monthly credits could not be read from " + (", ".join(unread) or "the statement")
+                + " — upload a text PDF from the bank, or the statement-analysis report", ["bank_statements"])
         if bank.get("months") and rev:
             n = len(bank["months"])
             annual = bank["total_credits_cr"] * 12 / n

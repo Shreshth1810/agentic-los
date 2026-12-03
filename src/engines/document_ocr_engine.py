@@ -57,6 +57,73 @@ def _get_tesseract():
     return _pytesseract, _Image
 
 
+_OCR_OK: bool | None = None
+
+
+def ocr_available() -> bool:
+    """Tesseract can actually run here (the pytesseract package alone is not enough: it calls the binary)."""
+    global _OCR_OK
+    if _OCR_OK is None:
+        tess, _ = _get_tesseract()
+        try:
+            tess.get_tesseract_version()
+            _OCR_OK = True
+        except Exception:
+            _OCR_OK = False
+            _log.warning("Tesseract OCR is not installed — scanned pages cannot be read (set TESSERACT_CMD)")
+    return _OCR_OK
+
+
+_SCANNED: dict[tuple, list[int]] = {}
+
+
+def scanned_pages(filepath: Path) -> list[int]:
+    """Pages (1-based) that carry an image but almost no text layer: scans only OCR can read. A blank separator
+    page (no image) is not one. Cached per file version; a few seconds for a 500-page annual report."""
+    filepath = Path(filepath)
+    try:
+        st = filepath.stat()
+    except OSError:
+        return []
+    key = (str(filepath), st.st_mtime_ns, st.st_size)
+    if key not in _SCANNED:
+        pages = []
+        try:
+            doc = _get_fitz().open(str(filepath))
+            for i in range(doc.page_count):
+                page = doc[i]
+                if len(page.get_text("text").strip()) < 50 and page.get_images(full=False):
+                    pages.append(i + 1)
+            doc.close()
+        except Exception:
+            _log.debug("Scanned-page check failed for %s", filepath.name, exc_info=True)
+        _SCANNED[key] = pages
+    return _SCANNED[key]
+
+
+def unreadable_documents(folder: Path) -> list[dict]:
+    """The borrower's PDFs this server cannot read because they are scanned and OCR is not installed: documents
+    where at least a fifth of the pages are scans (a photo page in a 300-page annual report is not one). Empty
+    when OCR works."""
+    folder = Path(folder)
+    if ocr_available() or not folder.is_dir():
+        return []
+    out = []
+    for f in sorted(folder.glob("*/*.pdf")):
+        pages = scanned_pages(f)
+        if not pages:
+            continue
+        try:
+            doc = _get_fitz().open(str(f))
+            total = doc.page_count
+            doc.close()
+        except Exception:
+            continue
+        if total and len(pages) >= max(1, 0.2 * total):
+            out.append({"document": f"{f.parent.name}/{f.name}", "pages": pages, "page_count": total})
+    return out
+
+
 # ─── Document Fingerprint & Authenticity ─────────────────────────────────────
 
 def compute_document_fingerprint(filepath: Path) -> dict[str, Any]:
@@ -243,7 +310,7 @@ def _looks_tabular(text: str) -> bool:
 def _ocr_page(page, filename: str, page_num: int) -> str:
     """OCR a single page using Tesseract. Returns extracted text or empty string."""
     tess, PILImage = _get_tesseract()
-    if tess is None:
+    if tess is None or not ocr_available():          # no binary: don't render each page at 300 DPI to fail
         return ""
 
     try:

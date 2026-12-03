@@ -146,6 +146,12 @@ def apply_verified_overrides(company_data: dict, overrides: dict) -> dict:
         if fs is None:
             continue
         line_items = dict(fs.line_items or {})
+        if "ebitda" in items and not {"total_income", "raw_material_cost", "employee_cost", "other_expenses"} & set(items):
+            # an EBITDA a person normalised (a one-off excluded) without changing the costs: the difference is kept
+            # as a stated adjustment, so the income-less-costs check still reconciles instead of calling the
+            # person's figure inconsistent data
+            line_items["ebitda_adjustment"] = round(float(line_items.get("ebitda_adjustment") or 0)
+                                                    + float(items["ebitda"]) - float(line_items.get("ebitda") or 0), 4)
         for key, value in items.items():
             line_items[key] = round(float(value), 4)
             applied["financials"].append(f"{period}.{key}")
@@ -262,10 +268,12 @@ def apply_uploaded_financial_overrides(company_data: dict, extraction: dict, emi
             emit("Using latest RM-uploaded provisional / management financials for current-period analysis...")
 
     exchange_data = extraction.get("exchange") or {}
+    # only the nine-month column's figure: an unlabelled "first revenue number" can be a note number, a quarter or a
+    # half-year, and annualising it as nine months gives a wrong exchange-filing revenue
     nine_month_revenue = _first_numeric(exchange_data.get("nine_month_revenue"))
-    exchange_revenue = nine_month_revenue or _first_numeric(exchange_data.get("revenue"))
+    exchange_revenue = nine_month_revenue
     if exchange_revenue > 0:
-        annualized_revenue = round(exchange_revenue * (12 / 9), 2) if nine_month_revenue else exchange_revenue
+        annualized_revenue = round(exchange_revenue * (12 / 9), 2)
         company_data["exchange_filing"] = FinancialStatement(
             entity_id=borrower.entity_id,
             period=f"9M {date.today().year}",

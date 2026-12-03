@@ -12,6 +12,9 @@
 # (gate deviations_proposed); the Sanctioning Authority approves or rejects each before Sanction
 # (gate deviations_approved). ``hard_rules_deviable: false``: a failed hard rule cannot be approved as a
 # deviation — it must be resolved (re-run the CAM with the missing evidence) or the proposal declined.
+# Key risk challenges: Underwriting records a decision on every HIGH (or CRITICAL) one before recommending
+# (gate challenges_answered) — accept with a justification, reduce the amount or decline; asking the RM for evidence
+# is not a decision. Medium and low ones are shown, never blocking.
 deviation_register:
   hard_rules_deviable: false
 
@@ -35,7 +38,7 @@ stages:
     actions: [approve, reject, send_back]
     labels: {approve: Recommend for Sanction, send_back: Return to RM, reject: Decline}
     send_back_to: rm
-    gates: [cam_ready, cam_current, required_answered, deviations_proposed]
+    gates: [cam_ready, cam_current, required_answered, challenges_answered, deviations_proposed]
   - id: sanction
     role: sanctioning_authority
     label: Sanctioning Authority (DoFP)

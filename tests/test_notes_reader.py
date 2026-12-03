@@ -37,6 +37,22 @@ def test_rules_read_the_standard_wording():
     assert "going_concern" not in by                                       # the auditor's boilerplate is not a finding
 
 
+def test_a_long_caro_clause_keeps_its_not_and_is_clean():
+    """A CARO annexure with no full stops between clauses (as in Vinati Organics' FY2026 report, p.135): the matched
+    words are far into one long "sentence" — the quote is taken around them, so "has not defaulted" stays clean."""
+    filler = " ".join(f"({c}) the Company has maintained proper records of item {n} as required by the Order"
+                      for n, c in enumerate("abcdefgh"))
+    caro = ("Annexure B to the Independent Auditor's Report. Companies (Auditor's Report) Order, 2020 (CARO). (vii) "
+            + filler + " ix) a) The Company has not defaulted in repayment of loans or other borrowings or in the "
+            "payment of interest thereon to any lender during the year b) we report that the Company has not been "
+            "declared wilful defaulter by any bank or financial institution or government or any government authority")
+    pages = [PAGES[1], caro]
+    by = {f["topic"]: f for f in nr.read_by_rules(pages, nr.locate(pages))["findings"]}
+    assert by["caro_default"]["severity"] == "info" and "not defaulted" in by["caro_default"]["quote"]
+    assert by["caro_wilful_defaulter"]["severity"] == "info" and "wilful defaulter" in by["caro_wilful_defaulter"]["quote"]
+    assert len(by["caro_default"]["quote"]) <= 300 and by["caro_default"]["page"] == 2
+
+
 def test_findings_whose_quote_is_not_on_the_page_are_dropped():
     model = {"opinion": "unmodified", "findings": [
         {"topic": "caro_default", "severity": "high", "finding": "Default to GOI", "page": 4,

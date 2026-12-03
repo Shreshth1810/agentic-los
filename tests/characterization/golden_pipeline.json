@@ -21,7 +21,7 @@
     ],
     "conditions": [
       "Evidence to be obtained and verified before sanction: Borrower must not be flagged in fraud registry (RBI CFMC); Borrower must not be on RBI defaulter list",
-      "Explore additional collateral to improve coverage to 1.5x"
+      "Explore additional collateral: cover on forced-sale value is 1.18x against the 1.5x the policy looks for"
     ],
     "tier1": [
       "HR_BUREAU_STATUS:pass",
@@ -265,7 +265,7 @@
       70.0
     ],
     "conditions": [
-      "Explore additional collateral to improve coverage to 1.5x"
+      "Explore additional collateral: cover on forced-sale value is 1.13x against the 1.5x the policy looks for"
     ],
     "tier1": [
       "HR_BUREAU_STATUS:pass",
@@ -506,7 +506,7 @@
     ],
     "conditions": [
       "Resolve 1 HIGH exception(s) before disbursement",
-      "Explore additional collateral to improve coverage to 1.5x"
+      "Explore additional collateral: cover on forced-sale value is 1.05x against the 1.5x the policy looks for"
     ],
     "tier1": [
       "HR_BUREAU_STATUS:pass",
@@ -628,7 +628,7 @@
     "conditions": [
       "Requires Credit Committee approval",
       "All HIGH/CRITICAL exceptions must be resolved before disbursement",
-      "Explore additional collateral to improve coverage to 1.5x"
+      "Explore additional collateral: cover on forced-sale value is 1.08x against the 1.5x the policy looks for"
     ],
     "tier1": [
       "HR_BUREAU_STATUS:pass",
@@ -1105,7 +1105,7 @@
     "conditions": [
       "Requires Credit Committee approval",
       "All HIGH/CRITICAL exceptions must be resolved before disbursement",
-      "Explore additional collateral to improve coverage to 1.5x"
+      "Explore additional collateral: cover on forced-sale value is 1.03x against the 1.5x the policy looks for"
     ],
     "tier1": [
       "HR_BUREAU_STATUS:pass",
@@ -1705,7 +1705,7 @@
       68.0
     ],
     "conditions": [
-      "Explore additional collateral to improve coverage to 1.5x"
+      "Explore additional collateral: cover on forced-sale value is 1.15x against the 1.5x the policy looks for"
     ],
     "tier1": [
       "HR_BUREAU_STATUS:pass",
@@ -2076,7 +2076,7 @@
       70.0
     ],
     "conditions": [
-      "Explore additional collateral to improve coverage to 1.5x"
+      "Explore additional collateral: cover on forced-sale value is 1.05x against the 1.5x the policy looks for"
     ],
     "tier1": [
       "HR_BUREAU_STATUS:pass",
@@ -2320,7 +2320,7 @@
     ],
     "conditions": [
       "Resolve 1 HIGH exception(s) before disbursement",
-      "Explore additional collateral to improve coverage to 1.5x"
+      "Explore additional collateral: cover on forced-sale value is 1.06x against the 1.5x the policy looks for"
     ],
     "tier1": [
       "HR_BUREAU_STATUS:pass",

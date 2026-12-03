@@ -75,12 +75,16 @@ async def set_active_llm(request: Request):
     if narrative_mode:
         lc.setdefault("narrative", {})["mode"] = narrative_mode
     config.update_config("llm_providers", lc)
+    from src.core.llm_provider import mark_available
+    mark_available()                                   # new settings: try the AI again at once
     return {"active_provider": lc["active_provider"],
             "narrative_mode": lc.get("narrative", {}).get("mode")}
 
 
 @router.post("/llm/test")
 async def test_llm():
+    from src.core.llm_provider import mark_available
+    mark_available()                                   # a test is a fresh attempt
     return create_llm_provider(config.get_active_llm_provider()).test_connection()
 
 

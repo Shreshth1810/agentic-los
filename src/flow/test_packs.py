@@ -66,6 +66,31 @@ def files(pack: dict) -> list[tuple[Path, str]]:
     return out
 
 
+def missing_public(pack: dict) -> dict[str, str]:
+    """The public documents the pack names (file → URL) that are not on this server yet: ``public/`` is not in git,
+    so on a fresh checkout a pack has only its demo documents until they are downloaded."""
+    folder = pack["dir"] / "public"
+    return {n: u for n, u in (pack.get("public") or {}).items() if not (folder / n).is_file()}
+
+
+def fetch_public(pack: dict, client) -> tuple[list[str], dict[str, str]]:
+    """Download the pack's missing public documents with the agents' polite client (robots.txt, rate limits).
+    Returns (downloaded file names, {file: why it failed}); a reply that is not a PDF is not kept."""
+    folder = pack["dir"] / "public"
+    got, failed = [], {}
+    for name, url in missing_public(pack).items():
+        try:
+            resp = client.get(url, cache_hours=24 * 30, accept="application/pdf")
+            if resp.status != 200 or not resp.content.startswith(b"%PDF"):
+                raise ValueError(f"not a PDF (HTTP {resp.status})")
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(resp.content)
+            got.append(name)
+        except Exception as e:                          # the rest of the pack still loads
+            failed[name] = str(e)[:120] or type(e).__name__
+    return got, failed
+
+
 def copy_into(pack: dict, folder: Path) -> list[str]:
     """Copy the pack into a borrower's document folder; returns 'category/file' for each document."""
     done = []

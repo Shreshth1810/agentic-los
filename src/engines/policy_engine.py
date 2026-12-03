@@ -737,12 +737,13 @@ def tier3_recommendation(
 
     # Collateral requirement
     if collateral_coverage >= 1.5:
-        collateral_req = f"Adequate — coverage ratio {collateral_coverage:.2f}x"
+        collateral_req = f"Adequate — cover {collateral_coverage:.2f}x on forced-sale value"
     elif collateral_coverage >= 1.0:
-        collateral_req = f"Marginal — coverage ratio {collateral_coverage:.2f}x. Consider additional security."
-        conditions.append("Explore additional collateral to improve coverage to 1.5x")
+        collateral_req = f"Marginal — cover {collateral_coverage:.2f}x on forced-sale value. Consider additional security."
+        conditions.append(f"Explore additional collateral: cover on forced-sale value is {collateral_coverage:.2f}x "
+                          "against the 1.5x the policy looks for")
     else:
-        collateral_req = f"Insufficient — coverage ratio {collateral_coverage:.2f}x"
+        collateral_req = f"Insufficient — cover {collateral_coverage:.2f}x on forced-sale value"
         conditions.append("MANDATORY: Additional collateral required before disbursement")
 
     # Exception notes

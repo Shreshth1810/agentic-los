@@ -49,6 +49,15 @@ _QUESTION_START = ("what", "why", "how", "who", "when", "where", "which", "is ",
                    "show", "explain", "tell", "list", "summar", "compare", "give")
 _EDIT = re.compile(r"^(?:please\s+)?(?:change|set|update|make|correct)\s+(?:the\s+)?(.+?)\s+(?:to|=|as)\s+(.+?)"
                    r"(?:\s*(?:,|;|\.)?\s+(?:because|since|reason:?|as)\s+(.+))?$", re.I | re.S)
+# "Ask Copilot" on a blocker in the action bar
+_CLEAR = re.compile(r"^\s*how do i clear this\s*:", re.I)
+
+# "what is still missing?" — answered from the proposal's live state, before and after the CAM
+_MISSING = re.compile(r"\bwhat(?:'s| is| are)? (?:still |else )?(?:missing|pending|outstanding|left|incomplete|remaining)\b|"
+                      r"\bwhat (?:else )?(?:do|does) (?:i|we|it|this proposal) (?:still )?need\b|"
+                      r"\b(?:is |are )?(?:anything|something) (?:still |else )?(?:missing|pending|outstanding)\b|"
+                      r"\bwhat remains\b|\bwhat(?:'s| is) not (?:done|complete|filled)\b", re.I)
+
 _PLAN = re.compile(r"what (do|should|must|can) (i|we) do|what (do|should) i do next|next steps?|what now|what to do|"
                    r"what (i|we) (should|must|need to|have to|can) do|what should (be done|happen)|should i (proceed|"
                    r"approve|recommend|sanction|return|decline)|how (do|should) i proceed|"
@@ -688,6 +697,38 @@ class FlowService:
         self._start_acquire(case_id, only)
         return self._require(case_id)
 
+    def upload_sources_auto(self, case_id: str, session: dict, files: list[tuple[str, bytes]]) -> dict:
+        """Several documents dropped at once: each is sorted to its data source (src/flow/acquire/classify.py) and
+        read by that source's agent. A document that is not clearly one kind is left for the RM to place."""
+        import tempfile
+        from src.flow.acquire.classify import classify_pdf
+
+        with self._lock:
+            case = self._require(case_id)
+            if self._at_stage(case, session)["id"] != self.stages()[0]["id"]:
+                raise ForbiddenError("Data source documents are added at Origination")
+            if not self.acquirer:
+                raise InvalidRequestError("Data acquisition is not enabled")
+        takes = {s["id"]: s for s in self.acquirer.sources() if s.get("upload")}
+        placed, unsure = [], []
+        for name, content in files:
+            if not content.startswith(b"%PDF"):
+                unsure.append({"file": name, "why": "not a PDF"})
+                continue
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                tmp.write(content)
+                tmp_path = Path(tmp.name)
+            try:
+                sid = classify_pdf(tmp_path, name, set(takes))
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            if not sid:
+                unsure.append({"file": name, "why": "could not tell which source it is"})
+                continue
+            self.upload_source(case_id, session, sid, name, content)
+            placed.append({"file": name, "source": sid, "label": takes[sid]["label"]})
+        return {"placed": placed, "unsure": unsure}
+
     def refresh_sources(self, case_id: str, session: dict) -> dict:
         with self._lock:
             case = self._require(case_id)
@@ -741,16 +782,44 @@ class FlowService:
             if not loaded:
                 raise NotFoundError(f"The test pack {pack['id']} has no documents on this server")
             public = sum(1 for f in loaded if f.split("/")[0] in ("financials", "ratings"))
+            missing = test_packs.missing_public(pack)
             self._log(case, "test_pack_loaded", session, pack=pack["id"], files=loaded)
             case["test_pack_loaded"] = {"pack": pack["id"], "by": session["user"]["name"], "at": self._stamp()}
             if (case.get("ask") or {}).get("kind") == "source_doc":
                 case["ask"] = None
             self._say(case, f"Test pack loaded for {pack['name']}: {len(loaded)} documents ({public} public: annual "
-                            f"reports and rating rationale; the rest UAT demo documents). The agents are reading them.")
+                            f"reports and rating rationale; the rest UAT demo documents). "
+                            + (f"Downloading the borrower’s {len(missing)} public document(s) not yet on this "
+                               f"server ({', '.join(missing)}). " if missing else "")
+                            + "The agents are reading them.")
             case["acquisition"] = {**(case.get("acquisition") or {}), "state": "running"}
             self._save(case)
-        self._start_acquire(case_id)
+        if missing:
+            # the annual reports are not in git: fetch them first, so the CAM is not built on demo documents alone
+            threading.Thread(target=self._fetch_pack_public, args=(case_id, pack), daemon=True,
+                             name=f"flow-pack-{case_id}").start()
+        else:
+            self._start_acquire(case_id)
         return self._require(case_id)
+
+    def _fetch_pack_public(self, case_id: str, pack: dict) -> None:
+        from src.flow import test_packs
+        try:
+            got, failed = test_packs.fetch_public(pack, self.acquirer.client)
+        except Exception as e:                                    # never leaves the proposal stuck "running"
+            got, failed = [], {n: str(e)[:120] for n in test_packs.missing_public(pack)}
+        if got:
+            test_packs.copy_into(pack, self.documents_root / self._require(case_id)["entity_id"])
+        with self._lock:
+            case = self._require(case_id)
+            if got:
+                self._say(case, f"Downloaded and filed: {', '.join(got)}.")
+            if failed:
+                log.warning("Test pack %s: could not download %s", pack["id"], failed)
+                self._say(case, f"Could not download {', '.join(failed)} for the test pack — upload the borrower’s "
+                                "annual report in Data Sources, or the CAM uses the demo documents only.", kind="warn")
+            self._save(case)
+        self._start_acquire(case_id)
 
     def wait_for_acquisition(self, case_id: str, timeout: float = 120) -> dict:
         end = time.time() + timeout
@@ -1022,7 +1091,52 @@ class FlowService:
         role = session["user"]["role"]
         rows = [self._row(c) for c in self.store.all()]
         mine = [r for r in rows if r["status"] == "open" and (r["role"] == role or role in r["queries_for"])]
-        return {"mine": mine, "all": rows, "others": [r for r in rows if r not in mine], "kpis": self._kpis(rows)}
+        # in this queue only because a clarification is addressed to this officer: that is their next step
+        for r in mine:
+            if r["role"] != role and role in r["queries_for"]:
+                r["next_step"] = {"text": "Answer the clarification", "tone": "todo"}
+        # most urgent first: the largest share of the stage's SLA already used
+        mine.sort(key=lambda r: -(float(r["ageing_hours"] or 0) / max(float(r["sla_hours"] or 1), 1)))
+        return {"mine": mine, "all": rows, "others": [r for r in rows if r not in mine], "kpis": self._kpis(rows),
+                "updates": self._updates(role)}
+
+    def _updates(self, role: str, days: int = 14) -> list[dict]:
+        """What happened to this officer's work, for the bell: a proposal returned to them, a clarification they
+        asked answered, a clarification asked of them, a CAM on their proposal finished (or stopped) — it runs
+        for a minute or two, so they have often moved on by then."""
+        since = (self.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        out = []
+        for c in self.store.all():
+            if c.get("archived"):
+                continue
+            base = {"case_id": c["case_id"], "borrower_name": c["borrower_name"]}
+            st = self.stage(c["stage"])
+            last = (c.get("decisions") or [])[-1:] or [None]
+            d = last[0]
+            if c["status"] == "open" and st["role"] == role and d and d.get("action") == "send_back" \
+                    and (d.get("at") or "") >= since:
+                out.append({**base, "kind": "returned", "at": d["at"],
+                            "text": f"Returned to you by {d.get('by')} ({d.get('stage_label')})",
+                            "detail": d.get("comment") or ""})
+            cam = c.get("cam") or {}
+            if c["status"] == "open" and st["role"] == role and cam.get("mode") == "generate":
+                if cam.get("state") == "ready" and (cam.get("generated_at") or "") >= since:
+                    out.append({**base, "kind": "cam_ready", "at": cam["generated_at"],
+                                "text": "CAM ready — review it and fill any missing fields", "detail": ""})
+                elif cam.get("state") == "failed" and (cam.get("failed_at") or "") >= since:
+                    out.append({**base, "kind": "cam_failed", "at": cam["failed_at"],
+                                "text": "CAM generation stopped — open the proposal to resume", "detail": ""})
+            for q in c.get("queries") or []:
+                if q.get("from_role") == role and q.get("status") == "answered" and (q.get("answered_at") or "") >= since:
+                    out.append({**base, "kind": "answered", "at": q["answered_at"],
+                                "text": f"{q.get('answered_by')} answered your clarification",
+                                "detail": q.get("question") or ""})
+                elif q.get("to_role") == role and q.get("status") == "open" and c["status"] == "open":
+                    out.append({**base, "kind": "asked", "at": q.get("raised_at") or "",
+                                "text": f"{q.get('from_name')} asked you a clarification",
+                                "detail": q.get("question") or ""})
+        out.sort(key=lambda u: u.get("at") or "", reverse=True)
+        return out[:12]
 
     def _ageing(self, case: dict) -> tuple[float, int, str]:
         st = self.stage(case["stage"])
@@ -1057,7 +1171,36 @@ class FlowService:
                 "open_queries": len(self._open_queries(c)),
                 "queries_for": sorted({q["to_role"] for q in self._open_queries(c)}),
                 "archived": bool(c.get("archived")),
-                "deletable": c["status"] != "disbursed" and not c.get("sanction")}
+                "deletable": c["status"] != "disbursed" and not c.get("sanction"),
+                "next_step": self._next_step(c, st)}
+
+    _NEXT = {"sources": "{n} document(s) needed", "verification": "Data difference to explain",
+             "cam_missing": "Generate the CAM", "cam_running": "CAM being generated", "cam_stale": "Re-run the CAM",
+             "fields": "{n} mandatory field(s) missing", "clarification": "Waiting on a clarification",
+             "overrides": "Overrides to review", "deviations": "Deviations to clear",
+             "conditions": "Conditions precedent open", "drawdown": "Prepare the disbursement request",
+             "release": "Compliance checks failing"}
+
+    def _next_step(self, c: dict, st: dict) -> Optional[dict]:
+        """The one thing that moves a proposal on, for the queue: the first blocker, shortly; or 'Ready to …'."""
+        if c["status"] != "open":
+            return None
+        from src.flow import help_guide as hg
+        try:
+            blocks = self.blockers(c, st)
+        except Exception:
+            return None
+        if not blocks:
+            label = self._labels(st).get("approve") if "approve" in (st.get("actions") or []) else None
+            return {"text": f"Ready: {label}" if label else "Ready", "tone": "ok"}
+        b = blocks[0]
+        kind = hg.blocker_kind(b)
+        pc = self._pending_counts(c)
+        n = pc["sources"] if kind == "sources" else pc["fields"] if kind == "fields" else 0
+        text = self._NEXT.get(kind, b.split(" — ")[0][:60]).replace("{n}", str(n or ""))
+        text = re.sub(r"^1 (\w+)\(s\)", r"1 \1", text).replace("(s)", "s")
+        return {"text": text.strip(), "tone": "wait" if kind in ("cam_running", "clarification") else "todo",
+                "more": len(blocks) - 1}
 
     def _kpis(self, rows: list[dict]) -> dict:
         open_ = [r for r in rows if r["status"] == "open"]
@@ -1319,8 +1462,20 @@ class FlowService:
             view = {**(view or {}), "state": "done", "percent": 100, "step": "CAM ready"}
         return {"case_id": case_id, "cam": cam, "job": view}
 
+    def _unreadable(self, entity_id: str) -> list[dict]:
+        """Scanned documents this server could not read (no OCR) — outside the lock: it opens the PDFs."""
+        if not self.documents_root:
+            return []
+        try:
+            from src.engines.document_ocr_engine import unreadable_documents
+            return unreadable_documents(self.documents_root / entity_id)
+        except Exception:
+            log.warning("Scanned-document check failed for %s", entity_id, exc_info=True)
+            return []
+
     def _cam_done(self, case_id: str, job, engine: dict) -> None:
         engine = self._with_limit(engine)
+        unread = self._unreadable(self._require(case_id)["entity_id"])
         with self._lock:
             case = self._require(case_id)
             if (case.get("cam") or {}).get("mode") == "upload":
@@ -1345,6 +1500,24 @@ class FlowService:
                                 + "; ".join(f"{f['title']}: {', '.join(f['figures'][:6])}" for f in fc["flagged"][:4])
                                 + ". Check them against the source before relying on the CAM (see **CAM** card).",
                           kind="warn")
+            told = set(case.get("unreadable_told") or [])
+            fresh = [u for u in unread if u["document"] not in told]
+            if fresh:
+                # without OCR a scanned document is read as blank: say so, instead of a CAM silently missing it
+                self._say(case, "OCR is not installed on this server, so these scanned documents could not be read: "
+                                + "; ".join(f"{u['document']} ({len(u['pages'])} of {u['page_count']} pages)"
+                                            for u in fresh[:5])
+                                + ". Figures only in them are not in the CAM — upload a text PDF, or check them by hand.",
+                          kind="warn")
+                case["unreadable_told"] = sorted(told | {u["document"] for u in fresh})
+            not_read = [d for d in ((engine.get("fact_pack") or {}).get("revenue_truth") or {}).get("not_read") or []
+                        if d not in set(case.get("unreadable_told") or [])]
+            if not_read:
+                # a GST return or bank statement the readers could not use: the revenue check was not done on it
+                self._say(case, "Revenue cross-check: could not use " + "; ".join(not_read[:5])
+                                + ". Revenue is checked only against what was read — upload a text PDF from the bank "
+                                  "or the GST portal, or the statement-analysis report, then rerun.", kind="warn")
+                case["unreadable_told"] = sorted(set(case.get("unreadable_told") or []) | set(not_read))
             for offered in (case.get("offered") or {}).values():
                 if "rerun" in offered:
                     offered.remove("rerun")
@@ -1429,7 +1602,7 @@ class FlowService:
                           kind="warn", stage=self.stages()[0]["id"])
                 self._save(case)
                 return
-            case["cam"] = {**case["cam"], "state": "failed", "error": error}
+            case["cam"] = {**case["cam"], "state": "failed", "error": error, "failed_at": self._stamp()}
             self._log(case, "cam_failed", None, error=error, sections_done=job.sections_done)
             self._say(case, f"CAM generation stopped: {error[:200]}. Sections already written are saved; Resume "
                             f"continues from where it stopped.", kind="warn")
@@ -1731,6 +1904,14 @@ class FlowService:
         only = sp.get("applies_to")
         return not only or (case.get("facility") or {}).get("product") in only
 
+    def _pending_counts(self, case: dict) -> dict:
+        """How many required data sources and mandatory fields are outstanding (the action bar's short blockers)."""
+        srcs = ((case.get("acquisition") or {}).get("sources") or {}).values()
+        return {"sources": sum(1 for s in srcs if s.get("requirement") == "required"
+                               and s["status"] not in ("fetched", "read")),
+                "fields": len(self._missing(case, required_only=True))
+                if (case.get("cam") or {}).get("state") == "ready" else 0}
+
     def _incomplete(self, case: dict) -> list[dict]:
         """The credit data fields that are not filled, each with why and who should provide it (fix list E7)."""
         stages = [s["id"] for s in self.stages()]
@@ -1920,6 +2101,15 @@ class FlowService:
             self._responded(case, session, challenge_id, kind, note)
             self._save(case)
             return case
+
+    @staticmethod
+    def _unanswered_high(case: dict) -> list[dict]:
+        """High-severity key risk challenges with no decision recorded (gate challenges_answered). Any answer counts
+        — accept with a justification, reduce the amount, decline — except "ask the RM for evidence", which is a
+        request: once the evidence is back, Underwriting still decides."""
+        resp = case.get("responses") or {}
+        return [a for a in case.get("against") or [] if str(a.get("severity") or "").upper() in ("HIGH", "CRITICAL")
+                and (resp.get(a["id"]) or {}).get("kind") in (None, "send_back")]
 
     def _responded(self, case: dict, session: dict, challenge_id: Optional[str], kind: str, note: str = "") -> None:
         a = next((x for x in case.get("against") or [] if x["id"] == challenge_id), None)
@@ -2133,12 +2323,21 @@ class FlowService:
                         "text": "All mandatory credit data fields are complete. Review the proposal and submit it "
                                 "for underwriting."}
         elif stage == "credit_risk":
-            for sp in dpx.specs():
-                d = case["dp"].get(sp["id"]) or {}
-                if d.get("status") == "skipped" and sp["id"] not in offered:
-                    return {"kind": "dp", "ref": sp["id"],
-                            "text": f"{sp['label']} was not provided at Origination ({d.get('skipped_by') or 'RM'}). "
-                                    f"Add it now? {sp.get('ask') or ''}", "quick": ["Leave as not provided"]}
+            pending = [sp for sp in dpx.specs() if (case["dp"].get(sp["id"]) or {}).get("status") == "skipped"
+                       and sp["id"] not in offered]
+            if len(pending) >= 2 and "skips" not in offered:
+                # several fields the RM marked not provided: one question for all of them, not one each
+                by = sorted({(case["dp"][sp["id"]].get("skipped_by") or "RM") for sp in pending})
+                return {"kind": "skips", "ref": "skips",
+                        "text": f"{len(pending)} optional fields were not provided at Origination ({', '.join(by)}): "
+                                f"{', '.join(sp['label'] for sp in pending)}. Leave them as not provided, or go "
+                                "through them one by one?", "quick": ["Leave all as not provided", "Go through them"]}
+            if pending:
+                sp = pending[0]
+                d = case["dp"][sp["id"]]
+                return {"kind": "dp", "ref": sp["id"],
+                        "text": f"{sp['label']} was not provided at Origination ({d.get('skipped_by') or 'RM'}). "
+                                f"Add it now? {sp.get('ask') or ''}", "quick": ["Leave as not provided"]}
         elif stage == "sanction":
             for ch in case["changes"]:
                 if ch["status"] == "pending":
@@ -2435,6 +2634,20 @@ class FlowService:
                     return
                 self._ask_next(case)
                 return
+        if kind == "skips":
+            if low in SKIP_WORDS or low.startswith(("leave", "skip", "not provided", "yes")):
+                left = [k for k, v in case["dp"].items() if v.get("status") == "skipped"
+                        and k not in ((case.get("offered") or {}).get(case["stage"]) or [])]
+                for k in left:
+                    self._skip(case, session, k)
+                self._offer(case, case["stage"], "skips")
+                self._say(case, f"{len(left)} field(s) left as not provided.")
+                self._ask_next(case)
+                return
+            if low.startswith(("go through", "one by one", "no")):
+                self._offer(case, case["stage"], "skips")
+                self._ask_next(case)
+                return
         if kind == "dp":
             sp = dpx.spec(ask["ref"])
             if low in SKIP_WORDS or low.startswith(("skip", "leave", "not provided")):
@@ -2486,12 +2699,22 @@ class FlowService:
                 case["ask"] = None
                 self._say(case, "Adjust the disbursement request on screen, then submit it.")
                 return
+        if _CLEAR.match(text):
+            self._explain_blocker(case, session, text)
+            return
+        if _MISSING.search(text):
+            self._what_is_missing(case, session)
+            return
         if _PLAN.search(text):
             focus = re.sub(r"^.*?answer:\s*", "", text).rstrip("?") if "answer:" in low else None
             self._plan(case, session, focus)
             return
         if _AMOUNT.search(text) and (case.get("risk") or {}).get("headroom"):
             self._amount(case, session)
+            return
+        from src.flow import help_guide as hg
+        if hg.is_help_question(text):
+            self._help(case, session, text)
             return
         self._answer(case, session, text)
 
@@ -2527,6 +2750,163 @@ class FlowService:
             case = self._require(case_id)
             return cp.clean(self._asked_record(case, session))
 
+    def _explain_blocker(self, case: dict, session: dict, question: str) -> None:
+        """'Ask Copilot' on an action-bar blocker: what it is, why it holds the stage and how to clear it."""
+        from src.flow import help_guide as hg
+
+        st = self.stage(case["stage"])
+        live = self.blockers(case, st) if case["status"] == "open" else []
+        out = hg.explain_blocker(question, live, self._help_topics())
+        msg = self._say(case, out["answer"], kind="answer", stage=self.stage_of_role(session["user"]["role"]))
+        msg["provenance"] = "guide"
+        if out.get("goto"):
+            msg["goto"] = out["goto"]
+        # the one action that clears it, offered in the answer itself
+        offer = {"sources": "upload", "cam_missing": "generate"}.get(out.get("kind") or "")
+        if offer:
+            msg["offer"] = offer
+        self._log(case, "chat_question", session, question=question[:300], answered_by="blocker_help")
+
+    def _what_is_missing(self, case: dict, session: dict) -> None:
+        """'What is still missing?' from the proposal's live state: the documents, the CAM, the fields and whatever
+        holds the stage's main button — the same things the action bar and What needs you show."""
+        role = session["user"]["role"]
+        st = self.stage(case["stage"])
+        mine = case["status"] == "open" and st["role"] == role
+        cam = case.get("cam") or {}
+        state = cam.get("state") or "none"
+        parts: list[str] = []
+        goto = None
+        if case["status"] != "open":
+            parts.append(f"This proposal is closed ({case['status']}); nothing more is needed on it.")
+        else:
+            acq = case.get("acquisition") or {}
+            need = [s["label"] for s in (acq.get("sources") or {}).values()
+                    if s.get("requirement") == "required" and s["status"] not in ("fetched", "read")]
+            if need:
+                parts.append("**Documents still needed** (upload each in **Documents & CAM → Data Sources**):\n"
+                             + "\n".join(f"- {x}" for x in need))
+                goto = "sec-src"
+            if state in ("none", "failed", "stopped") and not cam.get("ingested"):
+                parts.append("**The CAM has not been generated yet.** Open **Documents & CAM** and click **Generate "
+                             "CAM (AI)** (or **Ingest Bank CAM**)" + (" once the documents above are in" if need else "")
+                             + ". The credit data fields are filled from it; I will then ask for anything missing.")
+                goto = goto or "sec-cam"
+            elif state == "running":
+                parts.append("**The CAM is being generated** — the fields still missing will be clear when it "
+                             "finishes.")
+            else:
+                if cam.get("stale"):
+                    parts.append("**The CAM is out of date** — click **Re-run CAM** on Documents & CAM.")
+                    goto = goto or "sec-cam"
+                req = self._missing(case, required_only=True)
+                opt = [sp for sp in self._missing(case) if not sp.get("required")]
+                if req:
+                    parts.append("**Mandatory fields still missing** (Borrower data → **Provide**, or answer me "
+                                 "here):\n" + "\n".join(f"- {sp['label']}" for sp in req[:10])
+                                 + (f"\n- … and {len(req) - 10} more" if len(req) > 10 else ""))
+                if opt:
+                    parts.append(f"**Optional fields not yet provided:** {len(opt)} — "
+                                 + ", ".join(sp["label"] for sp in opt[:5]) + ("…" if len(opt) > 5 else ""))
+            if mine:
+                shown = ("Required data sources pending", "Generate or ingest the CAM", "CAM generation in progress",
+                         "CAM out of date", "Mandatory fields pending")
+                rest = [b for b in self.blockers(case, st) if not b.startswith(shown)]
+                if rest:
+                    parts.append("**Also holding " + (self._labels(st).get("approve") or "the next step") + ":**\n"
+                                 + "\n".join(f"- {b}" for b in rest))
+            else:
+                parts.append(f"The proposal is at **{st['label']}**, with {self.officer(st['id'])} — only they can "
+                             f"move it on.")
+            if not parts:
+                parts.append("Nothing is missing: the documents, the CAM and the mandatory fields are complete"
+                             + (f", and **{self._labels(st).get('approve')}** is enabled." if mine and
+                                "approve" in (st.get("actions") or []) else "."))
+        msg = self._say(case, "\n\n".join(parts), kind="answer", stage=self.stage_of_role(role))
+        msg["provenance"] = "record"
+        if goto and mine:
+            msg["goto"] = {"label": "Take me there", "target": goto}
+        self._log(case, "chat_question", session, question="what is still missing", answered_by="live_state")
+
+    # ── Credit Copilot as the help guide (src/flow/help_guide.py) ────────────────────────────────────────────
+
+    def _help_topics(self) -> list[dict]:
+        from src.flow import help_guide as hg
+        return hg.topics(self.stages(), self.cfg().get("roles") or {})
+
+    def _help_llm(self):
+        if not self.llm_factory:
+            return None
+        try:
+            return self.llm_factory()
+        except Exception:
+            return None
+
+    def _help_context(self, session: dict, case: Optional[dict] = None, page: str = "") -> dict:
+        """Where the user is, for the help guide: who they are, the page, and — on a proposal — whose stage it is
+        and what is holding it (the same blockers the action bar shows)."""
+        role = session["user"]["role"]
+        mine_stage = self.stage_of_role(role)
+        ctx = {"user": session["user"]["name"], "role": role, "role_label": self.role_label(role),
+               "their_stage": self.stage(mine_stage)["label"] if mine_stage else None,
+               "page": "proposal" if case else (page or "work queue"),
+               "stages_in_order": [f"{s['label']} ({self.role_label(s['role'])})" for s in self.stages()]}
+        if not case:
+            return ctx
+        st = self.stage(case["stage"])
+        mine = case["status"] == "open" and st["role"] == role
+        labels = self._labels(st)
+        acts = st.get("actions") or []
+        cam = case.get("cam") or {}
+        ctx["proposal"] = {
+            "id": case["case_id"], "borrower": case["borrower_name"], "status": case["status"],
+            "status_label": {"open": "in progress", "disbursed": "disbursed", "rejected": "declined",
+                             "withdrawn": "withdrawn"}.get(case["status"], case["status"]),
+            "stage": st["label"], "held_by": f"{self.officer(st['id'])} ({self.role_label(st['role'])})",
+            "with_you": mine,
+            "main_action": labels.get("approve") if "approve" in acts else None,
+            "other_actions": [labels.get(a, a) for a in acts if a != "approve"],
+            "blocking": self.blockers(case, st) if mine else [],
+            "needs_justification": self._justify(case) if mine else [],
+            "cam": cam.get("state") or "none", "cam_running": cam.get("state") == "running",
+            "cam_out_of_date": bool(cam.get("stale")),
+            "copilot_waiting_for_your_answer": bool(mine and case.get("ask")),
+            "clarifications_for_you": [q["question"] for q in self._open_queries(case) if q.get("to_role") == role],
+            "sanctioned": bool(case.get("sanction"))}
+        return ctx
+
+    def _help(self, case: dict, session: dict, question: str) -> None:
+        """A how-to question asked in a proposal's Copilot panel, answered by the help guide."""
+        from src.flow import help_guide as hg
+
+        out = hg.answer(question, self._help_context(session, case), self._help_topics(), self._help_llm())
+        msg = self._say(case, out["answer"], kind="answer", stage=self.stage_of_role(session["user"]["role"]))
+        msg["provenance"] = "ai" if out["mode"] == "ai" else "guide"
+        if out.get("goto"):
+            msg["goto"] = out["goto"]
+        self._log(case, "chat_question", session, question=question[:300], answered_by="help_" + out["mode"])
+
+    def help(self, session: dict, message: str, page: str = "") -> dict:
+        """Copilot's help guide away from a proposal (queue, pipeline, analytics): nothing is stored."""
+        from src.flow import help_guide as hg
+
+        text = (message or "").strip()[:1000]
+        if not text:
+            raise InvalidRequestError("Type a question")
+        out = hg.answer(text, self._help_context(session, None, page), self._help_topics(), self._help_llm())
+        return {"answer": out["answer"], "mode": out["mode"], "topics": out.get("topics") or [],
+                "suggestions": hg.suggestions(session["user"]["role"], "list")}
+
+    def help_intro(self, session: dict, page: str = "") -> dict:
+        from src.flow import help_guide as hg
+
+        u = session["user"]
+        st = self.stage_of_role(u["role"])
+        return {"intro": f"Hi {u['name'].split()[0]} — I’m Credit Copilot. Ask me how to do anything in the app"
+                         + (f": what to do at {self.stage(st)['label']}, where a button or report is, or what a term "
+                            f"means." if st else "."),
+                "suggestions": hg.suggestions(u["role"], "list")}
+
     def _answer(self, case: dict, session: dict, question: str, builtin: bool = False) -> None:
         from src.application import copilot_agent
         from src.flow import copilot as cp
@@ -2544,7 +2924,16 @@ class FlowService:
                 llm = None
         rec = self._asked_record(case, session)
         out = cp.ask(question, cp.clean(rec), llm, system_prompt=cp.ADVISE_SYSTEM_PROMPT)
+        if out.get("mode") == "lookup" and not out.get("fields_used"):
+            # nothing in the record matches: the question may be about using the app
+            from src.flow import help_guide as hg
+            if hg.search(question, self._help_topics(), session["user"]["role"], "case", limit=1):
+                self._help(case, session, question)
+                return
         text = out["answer"]
+        if out.get("ai_error"):
+            log.warning("[COPILOT] AI answer not used for %s (%s): %s", case["case_id"], out.get("ai_failed"),
+                        out["ai_error"])
         if out.get("mode") != "ai" and out.get("note"):
             text += f"\n\n({out['note']})"
         msg = self._say(case, text, kind="answer", stage=self.stage_of_role(session["user"]["role"]))
@@ -2675,6 +3064,14 @@ class FlowService:
             pool.insert(0, "What should I do next?")
         return [q for q in pool if q.lower() not in asked][:2]
 
+    @staticmethod
+    def _help_suggestion(case: dict) -> list[str]:
+        """One how-to question for the Copilot panel (the help guide), next to the record questions."""
+        asked = {m["text"].strip().lower() for m in case.get("chat") or [] if m.get("from") == "user"}
+        q = next((q for q in ("How do I use this page?", "Why can’t I submit?", "What do I do at my stage?")
+                  if q.lower() not in asked), None)
+        return [q] if q and case["status"] == "open" else []
+
     # ── actions ──────────────────────────────────────────────────────────────
 
     def blockers(self, case: dict, stage: Optional[dict] = None) -> list[str]:
@@ -2687,7 +3084,8 @@ class FlowService:
             need = [s["label"] for s in srcs.values()
                     if s.get("requirement") == "required" and s["status"] not in ("fetched", "read")]
             if need:
-                out.append("Required data sources pending: " + ", ".join(need))
+                out.append("Required data sources pending: " + ", ".join(need)
+                           + " — upload in Documents & CAM → Data Sources")
             explained = case.get("verification_notes") or {}
             failed = [c for c in case["acquisition"].get("verification") or []
                       if c["status"] == "fail" and c.get("id") not in explained]
@@ -2711,6 +3109,11 @@ class FlowService:
                     out.append(f"{len(pend)} underwriting override(s) awaiting concurrence")
                 if disp:
                     out.append(f"{len(disp)} override(s) returned with remarks — return the proposal to Underwriting")
+            elif g == "challenges_answered" and cam.get("state") == "ready":
+                todo = self._unanswered_high(case)
+                if todo:
+                    out.append(f"{len(todo)} high-severity key risk challenge(s) need your answer: "
+                               + "; ".join(a["title"] for a in todo[:3]) + ("…" if len(todo) > 3 else ""))
             elif g == "deviations_proposed":
                 reg = case.get("register") or []
                 todo = [d for d in reg if d["deviable"] and d["status"] in ("open", "rejected")]
@@ -2843,13 +3246,31 @@ class FlowService:
                             "product": v("product") or case["facility"]["product"],
                             "tenor_months": v("tenor_months") or case["facility"]["tenor_months"],
                             "purpose": v("purpose") or case["facility"]["purpose"], "pricing": v("pricing"),
-                            "security": v("security"), "covenants": v("covenants"), "key_terms": v("key_terms"),
+                            "security": v("security"), "covenants": v("covenants"),
+                            "key_terms": self._sanction_terms(case, v("key_terms")),
                             "valid_until": (today + timedelta(days=90)).isoformat(),
                             "reference": f"SL/{case['case_id']}"}
         case["conditions"] = self._build_conditions(case, limit)
         case["drawdown"] = {"amount_cr": limit, "account": f"{case['borrower_name']} — current account",
                             "value_date": today.isoformat(), "purpose": case["sanction"]["purpose"],
                             "prepared_by": AGENT, "edited_by": None}
+
+    _STALE_TERM = re.compile(r"resolve \d+ high exception|all high/critical exceptions must be resolved", re.I)
+
+    def _sanction_terms(self, case: dict, text) -> str:
+        """The engine's key terms as sanctioned. Its "resolve the HIGH exceptions before disbursement" was written
+        before anyone looked at them; once Underwriting has decided every high-severity challenge (gate
+        challenges_answered), the sanction says who decided them instead of asking for it again."""
+        lines = [ln for ln in str(text or "").splitlines() if ln.strip()]
+        high = [a for a in case.get("against") or [] if str(a.get("severity") or "").upper() in ("HIGH", "CRITICAL")]
+        if not high or self._unanswered_high(case) or not any(self._STALE_TERM.search(ln) for ln in lines):
+            return str(text or "")
+        resp = case.get("responses") or {}
+        by = sorted({resp[a["id"]]["by"] for a in high if resp.get(a["id"], {}).get("by")})
+        kept = [ln for ln in lines if not self._STALE_TERM.search(ln)]
+        kept.append(f"• {len(high)} high-severity risk challenge(s) decided at Underwriting"
+                    + (f" by {', '.join(by)}" if by else "") + " — reasons in the record")
+        return "\n".join(kept)
 
     # ── conditions precedent and subsequent ──────────────────────────────────
 
@@ -2880,7 +3301,7 @@ class FlowService:
         rules = ((engine or {}).get("fact_pack") or {}).get("policy_decisions", {}).get("tier1_hard_rules") or []
         rule = next((r for r in rules if r.get("rule") == "HR_KYC_COMPLETE"), None)
         if rule and rule.get("result") == "pass":
-            return f"Met from the record — credit policy check HR_KYC_COMPLETE passed: {rule.get('details') or 'KYC on file'}"
+            return f"Met from the record — the credit policy’s KYC check passed: {rule.get('details') or 'KYC on file'}"
         return None
 
     def _apply_due_dates(self, case: dict) -> None:
@@ -3132,10 +3553,18 @@ class FlowService:
              "detail": (kyc.get("basis") or kyc["status"]) if kyc else "not in the conditions"},
             {"id": "no_open_disputes", "label": "All underwriting overrides concurred",
              "ok": not any(c["status"] in ("pending", "disputed") for c in case.get("changes") or []),
-             "detail": f"{sum(1 for c in case.get('changes') or [] if c['status'] == 'accepted')} concurred"},
+             "detail": self._concurred_text(case.get("changes") or [])},
             {"id": "account", "label": "Beneficiary account validated", "ok": bool(d.get("account")),
              "detail": d.get("account") or "—"},
         ]
+
+    @staticmethod
+    def _concurred_text(changes: list) -> str:
+        """The overrides check in words: "No overrides were made" rather than "0 concurred"."""
+        if not changes:
+            return "No overrides were made at Underwriting"
+        done = sum(1 for c in changes if c["status"] == "accepted")
+        return f"{done} of {len(changes)} override(s) concurred by the Sanctioning Authority"
 
     def document_file(self, case_id: str, condition_id: str, index: int) -> tuple[bytes, str]:
         case = self._require(case_id)
@@ -3263,6 +3692,7 @@ class FlowService:
                     else None, "groups": groups, "counts": counts, "actions": actions,
                     "ask": case.get("ask") if is_mine and (case.get("ask") or {}).get("stage") == case["stage"] else None,
                     "suggestions": self._suggestions(case, session),
+                    "help_suggestions": self._help_suggestion(case),
                     "header": {"cin": case.get("cin") or (dp.get("cin") or {}).get("value"),
                                "internal_rating": (dp.get("internal_rating") or {}).get("value"),
                                "external_rating": (dp.get("external_rating") or {}).get("value"),
@@ -3284,6 +3714,7 @@ class FlowService:
                                                                  f"{self.officer('sanction')} "
                                                                  f"({self.stage('sanction')['label']})"),
                     "ews_about": rk.EWS_ABOUT, "incomplete": self._incomplete(case),
+                    "pending_counts": self._pending_counts(case),
                     "register": case.get("register") or [],
                     "cam_sections": self._cam_section_count(),
                     "deviations": case.get("deviations") or [],

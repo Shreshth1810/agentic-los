@@ -18,6 +18,16 @@ _BUREAU_CLEAN = {"nil", "0", "0 dpd", "standard", "std", "current", "regular", "
 _BUREAU_OVERDUE = {"sma-0", "sma0", "sma-1", "sma1"}
 
 
+def _bureau_score(p: dict):
+    """The bureau's score as the officer reads it: a numeric score (CRIF / Experian) as given, else the CIBIL CMR rank
+    as "CMR-3" — a commercial report carries a rank, not a score, and the RM was asked for it although it was on file."""
+    if p.get("credit_score") is not None:
+        return p["credit_score"]
+    import re
+    m = re.search(r"\b(?:CMR[-\s]*)?(10|[1-9])\b", str(p.get("cmr_rank") or ""), re.I)
+    return f"CMR-{m.group(1)}" if m else None
+
+
 def classify_bureau_status(status) -> str:
     """'clean', 'overdue' (SMA-0/1) or 'adverse' (SMA-2, sub-standard, doubtful, loss) for a bureau status."""
     s = str(status if status is not None else "").strip().lower()
@@ -378,7 +388,7 @@ def build_cam_fact_pack(company_data: dict, assessment: CreditAssessment | None 
 
         "external_intelligence": {
             "mca_status": mca_data.get("payload", {}).get("status", "Unknown"),
-            "bureau_score": bureau_data.get("payload", {}).get("credit_score"),
+            "bureau_score": _bureau_score(bureau_data.get("payload", {}) or {}),
             "bureau_dpd_status": bureau_data.get("payload", {}).get("dpd_status"),
             "bureau_total_exposure_cr": bureau_data.get("payload", {}).get("total_exposure_cr"),
             "bureau_total_lenders": bureau_data.get("payload", {}).get("total_lenders"),

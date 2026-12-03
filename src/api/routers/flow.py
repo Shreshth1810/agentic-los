@@ -205,6 +205,17 @@ async def upload_source(case_id: str, source_id: str, file: UploadFile = File(..
     return svc.flow.view(case_id, s)
 
 
+@router.post("/cases/{case_id}/sources/auto")
+async def upload_sources_auto(case_id: str, files: list[UploadFile] = File(...),
+                              x_flow_session: Optional[str] = Header(None),
+                              svc: ServiceContainer = Depends(get_container)):
+    """Several documents at once, each sorted to its data source."""
+    s = _s(svc, x_flow_session)
+    got = [(f.filename or "document.pdf", await f.read()) for f in files[:30]]
+    out = svc.flow.upload_sources_auto(case_id, s, got)
+    return {**out, "view": svc.flow.view(case_id, s)}
+
+
 @router.post("/cases/{case_id}/sources/refresh")
 async def refresh_sources(case_id: str, x_flow_session: Optional[str] = Header(None),
                           svc: ServiceContainer = Depends(get_container)):
@@ -256,6 +267,24 @@ async def decide_change(case_id: str, change_id: str, body: Decision, x_flow_ses
     s = _s(svc, x_flow_session)
     svc.flow.decide_change(case_id, s, change_id, body.decision, body.comment)
     return svc.flow.view(case_id, s)
+
+
+class HelpQuestion(BaseModel):
+    message: str = ""
+    page: str = ""
+
+
+@router.get("/help")
+async def help_intro(page: str = "", x_flow_session: Optional[str] = Header(None),
+                     svc: ServiceContainer = Depends(get_container)):
+    return svc.flow.help_intro(_s(svc, x_flow_session), page)
+
+
+@router.post("/help")
+# sync: an answer may call the model
+def help_question(body: HelpQuestion, x_flow_session: Optional[str] = Header(None),
+                  svc: ServiceContainer = Depends(get_container)):
+    return svc.flow.help(_s(svc, x_flow_session), body.message, body.page)
 
 
 @router.post("/cases/{case_id}/chat")

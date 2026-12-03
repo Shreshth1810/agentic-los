@@ -126,8 +126,71 @@ def flatten(obj, prefix="") -> list[tuple[str, str]]:
     return out
 
 
+_NAME_KEYS = ("check", "title", "label", "name", "field", "source", "condition", "section", "company", "lender",
+              "director", "covenant", "stage label")
+
+
+def _nice(key: str) -> str:
+    k = str(key).replace("_", " ").strip()
+    return k[:1].upper() + k[1:]
+
+
+def _readable(record: dict, keys: list[str]) -> list[str]:
+    """Record lines as an officer reads them: "Group exposure (mandatory check): over the limit …" rather than
+    "mandatory checks[7].detail: …". Lines from the same item (one check, one challenge) are joined."""
+    items: dict[str, dict] = {}
+    order: list[str] = []
+    for key in keys:
+        m = re.match(r"^(.*)\[(\d+)\]\.([^.\[]+)$", key)
+        if m:
+            group, idx, leaf = m.group(1), int(m.group(2)), m.group(3)
+            obj = record
+            for part in re.findall(r"[^.\[\]]+|\[\d+\]", group):
+                obj = obj[int(part[1:-1])] if part.startswith("[") else (obj or {}).get(part)
+            item = (obj or [None] * (idx + 1))[idx] if isinstance(obj, list) and idx < len(obj) else {}
+            name = next((str(item[k]) for k in _NAME_KEYS if isinstance(item, dict) and item.get(k)), None)
+            kind = group.split(".")[-1].replace("_", " ")
+            kind = kind[:-1] if kind.endswith("s") and not kind.endswith("ss") else kind
+            head = f"**{name}** ({kind})" if name else f"**{_nice(kind)} {idx + 1}**"
+            gid = f"{group}[{idx}]"
+            if gid not in items:
+                items[gid] = {"head": head, "parts": []}
+                order.append(gid)
+                st = next((str(item[k]) for k in ("result", "status", "severity") if isinstance(item, dict)
+                           and item.get(k) and k != leaf), None)
+                if st:
+                    items[gid]["head"] += f" · {st}"
+            if not (isinstance(item, dict) and str(item.get(leaf, "")) == name):
+                items[gid]["parts"].append((leaf, _value(record, key)))
+        else:
+            gid = key
+            items[gid] = {"head": f"**{_nice(key.split('.')[-1])}**"
+                                  + (f" ({key.split('.')[-2].replace('_', ' ')})" if "." in key else ""),
+                          "parts": [(None, _value(record, key))]}
+            order.append(gid)
+    out = []
+    for gid in order:
+        it = items[gid]
+        parts = [v if leaf is None else f"{leaf.replace('_', ' ')}: {v}" for leaf, v in it["parts"] if v not in (None, "")]
+        out.append(f"- {it['head']}" + (" — " + "; ".join(parts) if parts else ""))
+    return out
+
+
+def _value(record: dict, key: str) -> str:
+    obj = record
+    for part in re.findall(r"[^.\[\]]+|\[\d+\]", key):
+        if part.startswith("["):
+            i = int(part[1:-1])
+            obj = obj[i] if isinstance(obj, list) and i < len(obj) else None
+        else:
+            obj = obj.get(part) if isinstance(obj, dict) else None
+        if obj is None:
+            return ""
+    return ", ".join(str(x) for x in obj) if isinstance(obj, list) else str(obj)
+
+
 def lookup_answer(question: str, record: dict, limit: int = 8) -> dict:
-    """No LLM: the record lines that share the most words with the question."""
+    """No LLM: the record lines that share the most words with the question, written out readably."""
     words = {w for w in re.findall(r"[a-z0-9]+", question.lower()) if len(w) > 2} - {
         "what", "the", "is", "are", "was", "how", "much", "for", "this", "application", "does", "and", "which", "why"}
     scored = []
@@ -137,10 +200,15 @@ def lookup_answer(question: str, record: dict, limit: int = 8) -> dict:
         if score:
             scored.append((score, key, value))
     scored.sort(key=lambda x: -x[0])
-    lines = [f"{k.replace('_', ' ')}: {v}" for _, k, v in scored[:limit]]
-    return {"answer": ("From the record:\n" + "\n".join(lines)) if lines else
-            "Nothing in the application record matches the question.", "provenance": "record",
-            "mode": "lookup", "fields_used": [k for _, k, _ in scored[:limit]]}
+    keys = [k for _, k, _ in scored[:limit]]
+    try:
+        lines = _readable(record, keys)
+    except Exception:                                           # never lose the answer to formatting
+        lines = [f"- {k.replace('_', ' ')}: {v}" for _, k, v in scored[:limit]]
+    return {"answer": ("Here is what this proposal’s record says:\n" + "\n".join(lines)) if lines else
+            "I couldn’t find that in this proposal’s record. If the CAM has not been generated yet, most details "
+            "appear once it is — or ask “What is still missing?”.", "provenance": "record",
+            "mode": "lookup", "fields_used": keys}
 
 
 def ask(question: str, record: dict, llm=None, system_prompt: Optional[str] = None) -> dict:
@@ -149,7 +217,7 @@ def ask(question: str, record: dict, llm=None, system_prompt: Optional[str] = No
         raise ValueError("Ask a question")
     if llm is None or getattr(llm, "name", "") == "mock":
         out = lookup_answer(question, record)
-        out["note"] = "AI is not configured (mock provider) — showing the matching record lines."
+        out["note"] = "AI is switched off — this lists the matching parts of the record."
         return out
     from src.services.observation_narrator import _parse_json_object, unsupported_figures
 
@@ -174,7 +242,17 @@ def ask(question: str, record: dict, llm=None, system_prompt: Optional[str] = No
             raise ValueError(f"quoted figures not in the record: {', '.join(bad[:4])}")
     except Exception as e:                                      # never pass an unchecked answer through
         out = lookup_answer(question, record)
-        out["note"] = f"The AI answer was rejected ({e}) — showing the matching record lines instead."
+        out["ai_error"] = f"{type(e).__name__}: {e}"
+        if isinstance(e, ValueError) and str(e).startswith(("quoted figures", "the model returned")):
+            # the model answered but the answer failed the figures check: worth telling the officer (and the AI
+            # governance pack counts these by "was rejected")
+            out["ai_failed"] = "rejected"
+            out["note"] = f"The AI answer was rejected ({e}) — showing the matching record lines instead."
+        else:
+            # the model could not be reached (credentials, network, quota…): the details go to the server log,
+            # not to the officer
+            out["ai_failed"] = "unavailable"
+            out["note"] = "AI answers are unavailable right now — this lists the matching parts of the record instead."
         return out
     return {"answer": text, "provenance": "ai", "mode": "ai",
             "model": getattr(llm, "model", None) or getattr(llm, "name", "llm"),

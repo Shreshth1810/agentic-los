@@ -411,7 +411,9 @@ def _unresolved_investigations(c: _Case) -> Optional[dict]:
     open_tasks.sort(key=lambda t: t["investigation_id"])
     return dict(
         rule_id="UNRESOLVED_INVESTIGATIONS", category="Unresolved investigations",
-        title="Key questions are still open",
+        # name what is open — "Key questions are still open" told the officer nothing
+        title=(f"Open before committee: {open_tasks[0]['title']}"
+               + (f" (+{len(open_tasks) - 1} more)" if len(open_tasks) > 1 else "")),
         challenge=(f"{len(open_tasks)} investigation(s) that must be closed before credit committee are still open: "
                    + "; ".join(t["title"] for t in open_tasks) + ". The proposal rests on figures and assumptions these "
                    "investigations are meant to verify."),

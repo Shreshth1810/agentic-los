@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -682,8 +682,9 @@ def llm_fields(text: str, spec: dict, llm, what: str) -> dict:
         return _parse_json_object(llm.generate(prompt=prompt, system_prompt="You extract facts from banking "
                                                "documents. Never guess a value that is not printed.",
                                                temperature=0.0, max_tokens=1500)) or {}
-    except Exception:
-        log.warning("AI reading of %s failed", what, exc_info=True)
+    except Exception as e:
+        from src.core.llm_provider import LLMUnavailableError
+        log.warning("AI reading of %s failed", what, exc_info=not isinstance(e, LLMUnavailableError))
         return {}
 
 
@@ -768,23 +769,478 @@ def read_bureau(path: Path, llm=None) -> dict:
     return {"payload": payload, "identity": identity_in(text), "name_found": payload["entity_name"], "page": 1}
 
 
+# ── Bank statements and GST returns: the demo summary format, real layouts, then the AI model ────────────────────
+#
+# A real statement is a list of transactions in the bank's own layout, in rupees; a real GSTR-3B is the portal's
+# form, one per month. Both are read in code (sums must be exact); the AI model is the fallback for layouts the code
+# cannot read, such as a bank-statement analysis report or a GSTR-9. Whatever is not read is said, not skipped.
+
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+_AMOUNT = re.compile(r"^-?(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{2}(?:\(?(?:cr|dr)\)?)?$", re.I)
+_CRDR = re.compile(r"^\(?(cr|dr)\)?\.?$", re.I)
+# credits that are not sales: reversals and refunds, loans drawn, deposits maturing, interest, money of its own
+_NOT_SALES = re.compile(
+    r"revers|\brev\b|\brefund|\breturn|\brtn\b|\bloan\b|disburs|\bdisb\b|\btl\b|\bwcdl\b|\bfd\b|fixed deposit|"
+    r"term deposit|\btd\b|maturity|premat|sweep|\bmod\b|interest|\bint\.?\s*(?:pd|paid|cr|credit)|\bself\b|"
+    r"own a/?c|own account|inter[- ]?(?:co|company|corporate)|\bicd\b|share capital|capital infusion|"
+    r"unsecured loan|tax refund", re.I)
+_RETURNED = re.compile(r"insuff|bounce|dishono|chq ret|cheque ret|i/w ret|o/w ret|ret chq|returned unpaid", re.I)
+
+
+def month_key(label) -> Optional[tuple[int, int]]:
+    """'Oct-2025', 'October 2025', '10/2025', '2025-10' → (2025, 10)."""
+    t = str(label or "").strip().lower()
+    m = re.match(r"([a-z]{3})[a-z]*[\s\-'/,]*(\d{2,4})$", t)
+    if m and m.group(1) in MONTHS:
+        y = int(m.group(2))
+        return (y + 2000 if y < 100 else y), MONTHS.index(m.group(1)) + 1
+    m = re.match(r"(\d{1,2})[/\-](\d{4})$", t) or None
+    if m:
+        return int(m.group(2)), int(m.group(1))
+    m = re.match(r"(\d{4})[/\-](\d{1,2})$", t)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def month_label(k: tuple[int, int]) -> str:
+    return f"{MONTHS[k[1] - 1].title()}-{k[0]}"
+
+
+def parse_date(tok: str) -> Optional[date]:
+    """A statement date: 05/04/2025, 05-04-25, 05.04.2025, 05-Apr-2025, 05 Apr 2025, 2025-04-05."""
+    t = re.sub(r"\s+", " ", str(tok or "").strip().lower().replace(",", " "))
+    for rx, order in ((r"(\d{1,2})[/\-. ](\d{1,2})[/\-. ](\d{2,4})", "dmy"),
+                      (r"(\d{1,2})[/\-. ]?([a-z]{3})[a-z]*[/\-. ]?(\d{2,4})", "dMy"),
+                      (r"(\d{4})-(\d{1,2})-(\d{1,2})", "ymd")):
+        m = re.fullmatch(rx, t)
+        if not m:
+            continue
+        a, b, c = m.groups()
+        try:
+            if order == "ymd":
+                return date(int(a), int(b), int(c))
+            mon = MONTHS.index(b) + 1 if order == "dMy" else int(b)
+            y = int(c)
+            return date(y + 2000 if y < 100 else y, mon, int(a))
+        except (ValueError, IndexError):
+            return None
+    return None
+
+
+def _unit_factor(text: str, default: float = 1e-7) -> float:
+    """Rupees → crore. A statement that says it is in crore or lakh is scaled accordingly."""
+    head = text[:3000].lower()
+    cur = r"(?:rs\.?|inr|₹|`|i)?"                         # the rupee sign often comes out as ` or I in PDF text
+    if re.search(rf"(?:rs\.?|inr|₹)\s*(?:in\s*)?(?:cr\b|crore)|\(\s*{cur}\s*(?:in\s*)?(?:cr|crores?)\s*\)|in crores?",
+                 head):
+        return 1.0
+    if re.search(rf"(?:rs\.?|inr|₹)\s*(?:in\s*)?(?:lakhs?|lacs?)|\(\s*{cur}\s*(?:in\s*)?(?:lakhs?|lacs?)\s*\)|"
+                 r"in (?:lakhs?|lacs)", head):
+        return 0.01
+    return default
+
+
+def _lines(path: Path) -> list[list[tuple[float, str]]]:
+    """Each printed line as [(x, word)], in reading order: statements without ruled tables are read this way."""
+    import pymupdf
+    out = []
+    with pymupdf.open(str(path)) as doc:
+        for page in doc:
+            rows: list[tuple[float, list]] = []
+            for w in sorted(page.get_text("words"), key=lambda w: (w[1] + w[3]) / 2):
+                y = (w[1] + w[3]) / 2
+                if rows and abs(y - rows[-1][0]) <= 2.5:     # words within ~2.5pt of each other share a line
+                    rows[-1][1].append((w[0], w[2], w[4]))
+                else:
+                    rows.append((y, [(w[0], w[2], w[4])]))
+            out += [[((x0 + x1) / 2, s) for x0, x1, s in sorted(ws)] for _, ws in rows]
+    return out
+
+
+def _holder_words(name: Optional[str]) -> list[str]:
+    stop = {"private", "pvt", "limited", "ltd", "the", "and", "co", "company", "india", "m/s", "ms", "llp", "inc"}
+    return [w for w in re.findall(r"[a-z0-9]+", str(name or "").lower()) if w not in stop and len(w) > 1][:2]
+
+
+def bank_transactions(path: Path, holder: Optional[str] = None) -> dict:
+    """A statement as a list of transactions, in any bank's layout: each dated line with an amount and a running
+    balance. Credit or debit is told by the balance moving (or by the column it sits under, or a Cr/Dr mark), so the
+    column names need not be known. Amounts are in rupees unless the statement says otherwise."""
+    lines = _lines(path)
+    flat = "\n".join(" ".join(s for _, s in ln) for ln in lines)
+    factor = _unit_factor(flat)
+    own = _holder_words(holder)
+    cols: dict[str, float] = {}
+    txns, opening = [], None
+    for ln in lines:
+        words = [s for _, s in ln]
+        low = " ".join(words).lower()
+        if "balance" in low and re.search(r"credit|deposit|\bcr\b", low) and re.search(r"debit|withdraw|\bdr\b", low):
+            found: dict[str, float] = {}                      # the column header: where credits and debits sit
+            for x, s in ln:
+                k = s.lower().strip(".():")
+                side = ("cr" if re.match(r"credit|deposit", k) else "dr" if re.match(r"debit|withdraw", k) else None)
+                if side and side not in found:
+                    found[side] = x
+            for x, s in ln:                                   # bare Cr / Dr headings only where no word names them
+                k = s.lower().strip(".():")
+                if k in ("cr", "dr") and k not in found:
+                    found[k] = x
+            cols.update(found)
+            continue
+        d, used = None, 0
+        for skip in (0, 1) if len(words) > 1 and re.fullmatch(r"\d{1,5}\.?", words[0]) else (0,):
+            for n in (1, 3, 2):                            # a serial-number column first is stepped over
+                if len(words) >= skip + n:
+                    d = parse_date(" ".join(words[skip:skip + n]))
+                    if d:
+                        used = skip + n
+                        break
+            if d:
+                break
+        amounts = []
+        for i, (x, s) in enumerate(ln):
+            if _AMOUNT.match(s):
+                mark = re.search(r"(cr|dr)", s, re.I)
+                nxt = ln[i + 1][1] if i + 1 < len(ln) else ""
+                if not mark and _CRDR.match(nxt):
+                    mark = _CRDR.match(nxt)
+                v = abs(float(re.sub(r"[^\d.]", "", s)))
+                amounts.append({"x": x, "v": v, "mark": (mark.group(1).lower() if mark else None),
+                                "neg": s.startswith("-")})
+        if not d or (re.search(r"opening|b/f|brought forward", low) and len(amounts) == 1):
+            if opening is None and re.search(r"opening|b/f|brought forward", low) and amounts:
+                b = amounts[-1]
+                opening = -b["v"] if b["mark"] == "dr" or b["neg"] else b["v"]
+            elif txns and not amounts and not re.search(r"page \d|statement|balance", low):
+                txns[-1]["narration"] += " " + " ".join(words)          # a narration carried to the next line
+            continue
+        if len(amounts) < 2:
+            continue
+        bal = amounts[-1]
+        balance = -bal["v"] if bal["mark"] == "dr" or bal["neg"] else bal["v"]
+        moved = [a for a in amounts[:-1] if a["v"] > 0]
+        if len(moved) != 1:
+            continue
+        a = moved[0]
+        narration = " ".join(w for w in words[used:] if not _AMOUNT.match(w) and not _CRDR.match(w))
+        txns.append({"date": d, "amount": a["v"], "x": a["x"], "mark": a["mark"], "balance": balance,
+                     "narration": narration})
+    if len(txns) >= 2 and txns[0]["date"] > txns[-1]["date"]:
+        txns.reverse()                                           # newest first: read oldest first
+    prev = opening
+    for t in txns:
+        side = None
+        if prev is not None and abs(abs(t["balance"] - prev) - t["amount"]) < 0.015:
+            side = "cr" if t["balance"] > prev else "dr"
+        elif "cr" in cols and "dr" in cols:
+            side = "cr" if abs(t["x"] - cols["cr"]) < abs(t["x"] - cols["dr"]) else "dr"
+        elif t["mark"]:
+            side = t["mark"]
+        t["side"], prev = side, t["balance"]
+    months: dict[tuple, dict] = {}
+    for t in txns:
+        if not t["side"]:
+            continue
+        k = (t["date"].year, t["date"].month)
+        m = months.setdefault(k, {"credits": 0.0, "debits": 0.0, "not_sales": 0.0, "count": 0, "returns": 0,
+                                  "closing": t["balance"], "first": t["date"], "last": t["date"]})
+        narr = t["narration"].lower()
+        if t["side"] == "cr":
+            if _NOT_SALES.search(narr) or (own and all(w in narr for w in own)):
+                m["not_sales"] += t["amount"]
+            else:
+                m["credits"] += t["amount"]
+                m["count"] += 1
+        else:
+            m["debits"] += t["amount"]
+        if _RETURNED.search(narr):
+            m["returns"] += 1
+        m["closing"], m["last"] = t["balance"], t["date"]
+    period = re.search(r"(?:from|period)\D{0,20}?(\d{1,2}[/\-. ]\w{2,9}[/\-. ]\d{2,4})\s*(?:to|-)\s*:?\s*"
+                       r"(\d{1,2}[/\-. ]\w{2,9}[/\-. ]\d{2,4})", flat, re.I)
+    p_from, p_to = (parse_date(period.group(1)), parse_date(period.group(2))) if period else (None, None)
+    whole = None if period else re.search(r"(?:from|period)\W{0,5}([A-Za-z]{3,9}[\s\-']+\d{2,4})\s*(?:to|-)\s*"
+                                          r"([A-Za-z]{3,9}[\s\-']+\d{2,4})", flat, re.I)
+    if whole and month_key(whole.group(1)) and month_key(whole.group(2)):     # "April 2024 to March 2025"
+        a, b = month_key(whole.group(1)), month_key(whole.group(2))
+        p_from, p_to = date(a[0], a[1], 1), date(b[0] + (b[1] == 12), b[1] % 12 + 1, 1) - timedelta(days=1)
+    keys = sorted(months)
+    if keys:                                                     # a part month at either end is not a month
+        start = p_from or months[keys[0]]["first"]
+        end = p_to or months[keys[-1]]["last"]
+        if len(keys) > 1 and start.day > 7 and (start.year, start.month) == keys[0]:
+            keys = keys[1:]
+        if len(keys) > 1 and end.day < 24 and (end.year, end.month) == keys[-1]:
+            keys = keys[:-1]
+    out = []
+    for k in keys:
+        m = months[k]
+        out.append({"month": month_label(k), "credits_cr": round(m["credits"] * factor, 4),
+                    "debits_cr": round(m["debits"] * factor, 4), "closing_cr": round(m["closing"] * factor, 4),
+                    "credit_count": m["count"], "returns": m["returns"],
+                    "non_sales_credits_cr": round(m["not_sales"] * factor, 4)})
+    return {"months": out, "transactions": len(txns), "unsided": sum(1 for t in txns if not t["side"]),
+            "period": (f"{p_from:%d/%m/%Y} to {p_to:%d/%m/%Y}" if p_from and p_to else
+                       f"{months[keys[0]]['first']:%d/%m/%Y} to {months[keys[-1]]['last']:%d/%m/%Y}" if keys else None)}
+
+
+def _account_no(text: str) -> Optional[str]:
+    m = re.search(r"(?:a/?c|account)\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z0-9*][A-Z0-9*\-]{4,24}[0-9])\b", text, re.I)
+    return re.sub(r"[\s\-]", "", m.group(1)).upper() if m and sum(c.isdigit() for c in m.group(1)) >= 6 else None
+
+
+def _bank_name(text: str) -> Optional[str]:
+    for ln in text[:4000].splitlines():
+        m = re.search(r"\b((?:[A-Za-z&.]+\s){0,3}bank(?:\s+of\s+[A-Za-z]+)?)(?:\s+(?:ltd\.?|limited))?\b", ln, re.I)
+        if m and not re.search(r"statement|account|branch|ifsc|address", m.group(1), re.I):
+            return m.group(1).strip()
+    return None
+
+
+def _months_payload(months: list[dict]) -> dict:
+    return {"months": months, "total_credits_cr": round(sum(m["credits_cr"] for m in months), 2),
+            "total_debits_cr": round(sum(m["debits_cr"] for m in months), 2),
+            "avg_balance_cr": round(sum(m["closing_cr"] for m in months) / len(months), 2) if months else None,
+            "returns": sum(m.get("returns") or 0 for m in months)}
+
+
+def llm_bank_summary(text: str, llm) -> list[dict]:
+    """A statement summary in a layout the code does not know (a bank-statement analysis report, a bank's own
+    monthly summary): the AI model reads its monthly totals. A long transaction list is not sent: sums are code's."""
+    got = llm_fields(text, {"amount_unit": "rupees, lakh or crore, as the document states",
+                            "monthly": "list of {month: 'Mon-YYYY', credits: number, debits: number, closing_balance: "
+                                       "number}, one per month the document totals; [] when it only lists transactions"},
+                     llm, "bank statement or bank-statement analysis report")
+    unit = str(got.get("amount_unit") or "rupees").lower()
+    factor = 1.0 if "cr" in unit else 0.01 if "lakh" in unit or "lac" in unit else 1e-7
+    out = []
+    for r in got.get("monthly") or []:
+        k = month_key((r or {}).get("month"))
+        try:
+            if k and r.get("credits") is not None:
+                out.append({"month": month_label(k), "credits_cr": round(float(r["credits"]) * factor, 4),
+                            "debits_cr": round(float(r.get("debits") or 0) * factor, 4),
+                            "closing_cr": round(float(r.get("closing_balance") or 0) * factor, 4),
+                            "credit_count": 0, "returns": 0})
+        except (TypeError, ValueError):
+            continue
+    return sorted(out, key=lambda m: month_key(m["month"]))
+
+
+def _other_document(path: Path, text: str, source: str) -> bool:
+    """True when the file is another kind of document: the classifier places it elsewhere, or nothing in its name or
+    text looks like a statement (a sanction letter filed with them). A file with statement signs that still could
+    not be read is reported; a scan without text is reported by the scanned-document check."""
+    try:
+        from src.flow.acquire.classify import classify, score
+        got = classify(path.name, text)
+        return (got is not None and got != source) or score(path.name, text).get(source, 0) == 0
+    except Exception:
+        return False
+
+
 def read_bank_statement(path: Path, llm=None) -> dict:
     text = "\n".join(page_texts(path))
     tables = pdf_tables(path)
     f = form_fields(text)
-    months = []
+    holder = _f(f, "account holder", "account name", "name of account holder", "customer name")
+    months, method, period, note = [], "summary", _f(f, "statement period", "period"), None
     for r in table_rows(tables, ("month", "opening", "credits", "debits", "closing"), 7):
         months.append({"month": r[0], "opening_cr": to_num(r[1]), "credits_cr": to_num(r[2]),
                        "debits_cr": to_num(r[3]), "closing_cr": to_num(r[4]), "credit_count": int(to_num(r[5])),
                        "returns": int(to_num(r[6]))})
-    payload = {"bank": _f(f, "bank"), "account_type": _f(f, "account type"), "account_holder": _f(f, "account holder"),
-               "period": _f(f, "statement period", "period"), "months": months,
-               "total_credits_cr": round(sum(m["credits_cr"] for m in months), 2),
-               "total_debits_cr": round(sum(m["debits_cr"] for m in months), 2),
-               "avg_balance_cr": round(sum(m["closing_cr"] for m in months) / len(months), 2) if months else None,
-               "returns": sum(m["returns"] for m in months), "limit_cr": _f(f, "sanctioned limit", "limit", num=True),
-               "avg_utilisation_pct": _f(f, "average utilisation", num=True)}
-    return {"payload": payload, "identity": identity_in(text), "name_found": payload["account_holder"], "page": 1}
+    if not months:
+        tx = bank_transactions(path, holder)
+        months, method, period = tx["months"], "transactions", period or tx["period"]
+        if tx["unsided"] > max(3, tx["transactions"] * 0.1):
+            note = f"{tx['unsided']} of {tx['transactions']} transactions could not be told credit or debit"
+    # a sanction letter or facility note filed with the statements is not a statement: not read, not reported
+    other = not months and _other_document(path, text, "bank_statements")
+    if not months and llm is not None and not other:
+        months, method = llm_bank_summary(text, llm), "ai"
+    bank = _f(f, "bank") or _bank_name(text)
+    payload = {"bank": bank, "account_type": _f(f, "account type"), "not_a_statement": other or None,
+               "consolidated": bool(re.search(r"consolidated|all bank", f"{bank} {_f(f, 'account type')}", re.I)),
+               "account_holder": holder, "account_no": _account_no(text), "period": period,
+               **_months_payload(months), "limit_cr": _f(f, "sanctioned limit", "limit", num=True),
+               "avg_utilisation_pct": _f(f, "average utilisation", num=True),
+               "read_method": method if months else None, "read_note": note, "document": path.name}
+    if method == "transactions" and months:
+        payload["non_sales_credits_cr"] = round(sum(m.get("non_sales_credits_cr") or 0 for m in months), 2)
+    return {"payload": payload, "identity": identity_in(text), "name_found": holder, "page": 1}
+
+
+def combine_bank_statements(payloads: list[dict]) -> dict:
+    """Statements of several accounts (or banks) as one: credits summed month by month, over the months every
+    account covers. The same account uploaded twice is counted once."""
+    accounts: dict[str, dict] = {}
+    whole = [p for p in payloads if p.get("months") and p.get("consolidated")]
+    used = [max(whole, key=lambda p: len(p["months"]))] if whole else payloads
+    for p in used:
+        if not p.get("months"):                 # a summary across all the banks already holds every account
+            continue
+        # the same account twice (a 6-month and a 12-month statement) is one account: by number, else bank and holder
+        key = (p.get("account_no") or "|".join(str(p.get(k) or "").lower() for k in ("bank", "account_holder")).strip("|")
+               or p.get("document") or str(len(accounts)))
+        mine = accounts.setdefault(key, {})
+        for m in p["months"]:
+            k = month_key(m["month"])
+            if k and (k not in mine or m.get("credit_count", 0) > mine[k].get("credit_count", 0)):
+                mine[k] = m
+    unread = [p.get("document") for p in payloads if not p.get("months") and p.get("document")
+              and not p.get("not_a_statement")]
+    if not accounts:
+        base = dict(payloads[0]) if payloads else {}
+        return {**base, **_months_payload([]), "unread": unread}
+    common = set.intersection(*(set(a) for a in accounts.values()))
+    if len(common) < 3:                                    # accounts over different periods: the longest one
+        best = max(accounts.values(), key=len)
+        accounts, common = {"best": best}, set(best)
+    months = []
+    for k in sorted(common):
+        rows = [a[k] for a in accounts.values()]
+        months.append({"month": month_label(k), "credits_cr": round(sum(r["credits_cr"] for r in rows), 4),
+                       "debits_cr": round(sum(r["debits_cr"] for r in rows), 4),
+                       "closing_cr": round(sum(r["closing_cr"] for r in rows), 4),
+                       "credit_count": sum(r.get("credit_count") or 0 for r in rows),
+                       "returns": sum(r.get("returns") or 0 for r in rows)})
+    first = next(p for p in payloads if p.get("months"))
+    banks = sorted({p.get("bank") for p in payloads if p.get("months") and p.get("bank")})
+    ks = sorted(common)
+    return {**first, **_months_payload(months), "accounts": len(accounts),
+            "bank": first.get("bank") if len(banks) <= 1 else f"{len(banks)} banks ({', '.join(banks)})",
+            "period": f"{month_label(ks[0])} to {month_label(ks[-1])}",
+            "documents": [p.get("document") for p in used if p.get("months")],
+            "unread": unread}
+
+
+def _fy(k: tuple[int, int]) -> int:
+    return k[0] + 1 if k[1] > 3 else k[0]
+
+
+def _cells_after(flat: str, label: str, n: int, start: int = 0) -> Optional[list[float]]:
+    """The first ``n`` numbers printed after ``label`` in a page flattened by joined() (wrapped label text skipped)."""
+    m = re.compile(label, re.I).search(flat, start)
+    if not m:
+        return None
+    out = []
+    for cell in flat[m.end():].split("|")[1:30]:
+        c = cell.strip()
+        if re.fullmatch(r"-?[\d,]+(?:\.\d+)?|-", c):
+            out.append(to_num(c))
+            if len(out) == n:
+                break
+        elif out:
+            break
+    return out or None
+
+
+_GST_MONTHS = ("january|february|march|april|may|june|july|august|september|october|november|december")
+
+
+def gstr3b_returns(text: str) -> list[dict]:
+    """Form GSTR-3B as the GST portal prints it, one return per month (or quarter): the taxable value of outward
+    supplies in table 3.1 — taxable (a), zero-rated (b), nil-rated and exempt (c) and non-GST (e), as aggregate
+    turnover counts them — and the tax on them. Amounts are in rupees."""
+    out = []
+    parts = re.split(r"(?=Form\s*GSTR-?3B)", text, flags=re.I)
+    for part in parts:
+        if not re.search(r"3\.1", part) or not re.search(r"outward\s+taxable\s+supplies", part, re.I):
+            continue
+        flat = joined(part)
+        y = re.search(r"(?:Year|Financial Year|F\.Y\.)\s*[|:\-]*\s*(20\d\d)\s*-\s*(\d{2,4})", flat, re.I)
+        per = re.search(rf"(?:Period|Month|Tax period|Return period)\s*[|:\-]*\s*({_GST_MONTHS})"
+                        rf"(?:\s*-\s*({_GST_MONTHS}))?", flat, re.I)
+        if not (y and per):
+            continue
+        start = int(y.group(1))
+        mons = [m.lower() for m in _GST_MONTHS.split("|")]
+        m1 = mons.index(per.group(1).lower()) + 1
+        m2 = mons.index(per.group(2).lower()) + 1 if per.group(2) else m1
+        k1, k2 = (start if m1 > 3 else start + 1, m1), (start if m2 > 3 else start + 1, m2)
+        a = _cells_after(flat, r"\(a\)\s*Outward\s+taxable\s+supplies", 5) or []
+        b = _cells_after(flat, r"\(b\)\s*Outward\s+taxable\s+supplies\s*\(zero", 5) or []
+        c = _cells_after(flat, r"\(c\)\s*Other\s+outward\s+supplies", 1) or []
+        e = _cells_after(flat, r"\(e\)\s*Non-?\s*GST\s+outward", 1) or []
+        if not a:
+            continue
+        taxable = sum(v[0] for v in (a, b, c, e) if v)
+        tax = sum(a[1:5]) + (b[1] if len(b) > 1 else 0)
+        filed = re.search(r"Date of (?:ARN|filing)\s*[|:\-]*\s*(\d{1,2}[/\-]\d{1,2}[/\-]\d{4})", flat, re.I)
+        filed_on = parse_date(filed.group(1)) if filed else None
+        due = date(k2[0] + (k2[1] == 12), k2[1] % 12 + 1, 24 if k1 != k2 else 20)
+        out.append({"period": month_label(k2) if k1 == k2 else f"{month_label(k1)} to {month_label(k2)}",
+                    "taxable_value_cr": round(taxable * 1e-7, 4),
+                    "tax_paid_cr": round(tax * 1e-7, 4), "filed_on": f"{filed_on:%d/%m/%Y}" if filed_on else None,
+                    "status": ("Filed on time" if filed_on and filed_on <= due else "Filed late" if filed_on
+                               else "Filed")})
+    return out
+
+
+def return_months(r: dict) -> set:
+    """The months a return covers: 'Apr-2025', or 'Apr-2025 to Jun-2025' for a quarterly return."""
+    ends = [month_key(s) for s in str(r.get("period") or "").split(" to ")]
+    if not ends or not all(ends):
+        return set()
+    a, b = ends[0], ends[-1]
+    n = (b[0] * 12 + b[1]) - (a[0] * 12 + a[1])
+    return {((a[0] * 12 + a[1] - 1 + i) // 12, (a[0] * 12 + a[1] - 1 + i) % 12 + 1) for i in range(n + 1)} \
+        if 0 <= n < 12 else set()
+
+
+def gst_turnover(returns: list[dict]) -> tuple[dict, dict]:
+    """Aggregate turnover for each financial year the returns cover in full (12 months), and the months found in
+    years they do not — a part year is not compared with a year's revenue."""
+    by_fy: dict[int, dict] = {}
+    for r in returns:
+        covered = return_months(r)
+        if not covered or r.get("taxable_value_cr") is None:
+            continue
+        fy = by_fy.setdefault(_fy(max(covered)), {"months": set(), "value": 0.0})
+        if covered & fy["months"]:
+            continue                                            # the same return twice
+        fy["months"] |= covered
+        fy["value"] += r["taxable_value_cr"] or 0
+    full = {f"aggregate_turnover_fy{y}_cr": round(v["value"], 2) for y, v in by_fy.items() if len(v["months"]) >= 12}
+    part = {f"fy{y}": len(v["months"]) for y, v in by_fy.items() if len(v["months"]) < 12}
+    return full, part
+
+
+def llm_gst(text: str, llm) -> dict:
+    """GST documents in a layout the code does not know (GSTR-9, a CA's certificate, another portal print)."""
+    got = llm_fields(text, {"gstin": "GSTIN", "legal_name": "legal name",
+                            "financial_year": "the financial year, e.g. 2024-25",
+                            "aggregate_turnover": "aggregate / total turnover for the year as printed (number)",
+                            "amount_unit": "rupees, lakh or crore, as the document states",
+                            "returns": "list of {period: 'Mon-YYYY', taxable_value: number, filed_on: 'dd/mm/yyyy'}"},
+                     llm, "GST return or GST turnover document")
+    unit = str(got.get("amount_unit") or "rupees").lower()
+    factor = 1.0 if "cr" in unit else 0.01 if "lakh" in unit or "lac" in unit else 1e-7
+    out = {"gstin": got.get("gstin"), "legal_name": got.get("legal_name"), "returns": []}
+    fy = re.search(r"(20\d\d)\s*-\s*(\d{2,4})", str(got.get("financial_year") or ""))
+    try:
+        if fy and got.get("aggregate_turnover") is not None:
+            out[f"aggregate_turnover_fy{int(fy.group(1)) + 1}_cr"] = round(float(got["aggregate_turnover"]) * factor, 2)
+        for r in got.get("returns") or []:
+            k = month_key((r or {}).get("period"))
+            if k and r.get("taxable_value") is not None:
+                out["returns"].append({"period": month_label(k), "taxable_value_cr": round(float(r["taxable_value"]) * factor, 4),
+                                       "tax_paid_cr": None, "filed_on": r.get("filed_on"), "status": "Filed"})
+    except (TypeError, ValueError):
+        log.warning("AI reading of GST figures gave non-numbers")
+    return out
+
+
+def _gst_status(payload: dict) -> dict:
+    returns = payload.get("returns") or []
+    late = sum(1 for r in returns if str(r.get("status") or "").lower() == "filed late"
+               or str(r.get("status") or "").lower() not in ("filed on time", "filed", "filed late"))
+    return {"filing_status": ("Regular" if returns and not late else "Delayed" if returns
+                              else payload.get("filing_status")),
+            "filing_detail": f"{len(returns) - late} of {len(returns)} returns filed on time" if returns
+            else payload.get("filing_detail"),
+            "last_return_filed": f"GSTR-3B {returns[-1]['period']}" if returns else payload.get("last_return_filed"),
+            "pending_returns": late}
 
 
 def read_gst(path: Path, llm=None) -> dict:
@@ -793,30 +1249,134 @@ def read_gst(path: Path, llm=None) -> dict:
     f = form_fields(text)
     returns = [{"period": r[0], "taxable_value_cr": to_num(r[1]), "tax_paid_cr": to_num(r[2]), "filed_on": r[3],
                 "status": r[4]} for r in table_rows(tables, ("return period", "taxable", "tax", "filed"), 5)]
-    turnover = {}
+    turnover, method = {}, "summary"
     for m in re.finditer(r"Aggregate turnover\s*(?:FY|F\.Y\.)\s*(20\d\d)-?(\d\d)\s*\(.*?\)\s*:\s*([\d,]+(?:\.\d+)?)",
                          text, re.I):
         turnover[f"aggregate_turnover_fy{2000 + int(m.group(2))}_cr"] = to_num(m.group(3))
-    late = sum(1 for r in returns if r["status"].lower() != "filed on time")
-    payload = {"gstin": _f(f, "gstin"), "legal_name": _f(f, "legal name"), "registration_status": _f(f, "status"),
+    gstin, name = _f(f, "gstin"), _f(f, "legal name")
+    if not returns and not turnover:
+        returns, method = gstr3b_returns(text), "gstr3b"
+        g = re.search(r"GSTIN(?:\s+of\s+the\s+supplier)?\s*[|:\-]*\s*(\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z])",
+                      joined(text))
+        n = re.search(r"Legal\s+name(?:\s+of\s+the\s+registered\s+person)?\s*[|:\-]*\s*([^|]{3,120})", joined(text), re.I)
+        gstin, name = gstin or (g.group(1) if g else None), name or (n.group(1).strip() if n else None)
+    other = not returns and not turnover and _other_document(path, text, "gst")
+    if not returns and not turnover and llm is not None and not other:
+        got, method = llm_gst(text, llm), "ai"
+        returns = got.pop("returns")
+        gstin, name = gstin or got.pop("gstin", None), name or got.pop("legal_name", None)
+        turnover = {k: v for k, v in got.items() if k.startswith("aggregate_turnover_fy") and v}
+    part = {}
+    if method != "summary" and returns:
+        full, part = gst_turnover(returns)
+        turnover = {**full, **turnover}
+    payload = {"gstin": gstin, "legal_name": name, "registration_status": _f(f, "status"),
                "registration_date": _f(f, "date of registration"), "nature_of_business": _f(f, "nature of business"),
-               **turnover, "returns": returns,
-               "filing_status": ("Regular" if returns and not late else "Delayed" if returns else _f(f, "filing status")),
-               "filing_detail": f"{len(returns) - late} of {len(returns)} returns filed on time" if returns else None,
-               "last_return_filed": f"GSTR-3B {returns[-1]['period']}" if returns else _f(f, "last return"),
-               "pending_returns": late}
-    return {"payload": payload, "identity": identity_in(text), "name_found": payload["legal_name"], "page": 1}
+               **turnover, "returns": returns, "turnover_part_year_months": part or None,
+               "read_method": method if returns or turnover else None, "document": path.name,
+               "not_a_statement": other or None,
+               "filing_status": _f(f, "filing status"), "last_return_filed": _f(f, "last return")}
+    payload.update(_gst_status(payload))
+    return {"payload": payload, "identity": identity_in(text), "name_found": name, "page": 1}
+
+
+def combine_gst(payloads: list[dict]) -> dict:
+    """GST documents as one record: every return once (a month in two documents counted once), the turnover a
+    document states, else the turnover of each full year the returns cover."""
+    returns, seen, stated = [], set(), {}
+    for p in payloads:
+        stated.update({k: v for k, v in p.items() if k.startswith("aggregate_turnover_fy") and v
+                       and k not in stated})
+        for r in p.get("returns") or []:
+            covered = return_months(r)
+            if not covered or covered & seen or r.get("taxable_value_cr") is None:
+                continue
+            seen |= covered
+            returns.append(r)
+    returns.sort(key=lambda r: min(return_months(r)))
+    full, part = gst_turnover(returns)
+    base = next((p for p in payloads if p.get("gstin")), payloads[0] if payloads else {})
+    out = {**base, **full, **stated, "returns": returns,
+           "turnover_part_year_months": {k: v for k, v in part.items()
+                                         if f"aggregate_turnover_{k}_cr" not in stated} or None,
+           "documents": [p.get("document") for p in payloads if p.get("returns") or gst_complete(p)]}
+    # a document that adds nothing (a GSTR-1 beside the GSTR-3B) is only worth a word when turnover is still missing
+    out["unread"] = [] if gst_complete(out) else [p.get("document") for p in payloads if not p.get("returns")
+                                                    and not gst_complete(p) and not p.get("not_a_statement")]
+    out.update(_gst_status(out))
+    return out
+
+
+def gst_complete(payload: dict) -> bool:
+    return any(k.startswith("aggregate_turnover_fy") and payload.get(k) for k in payload)
+
+
+def _listed(v) -> Optional[bool]:
+    """A list-search result as True (on the list), False (not on it) or None (not stated)."""
+    t = str(v or "").strip().lower()
+    if not t:
+        return None
+    if t.startswith(("no", "not ", "nil", "none", "clear", "negative", "false", "0")) or "no match" in t \
+            or "not found" in t or "not listed" in t or "not reported" in t:
+        return False
+    if t.startswith(("yes", "listed", "match", "found", "flagged", "reported", "positive", "true")):
+        return True
+    return None
+
+
+def read_registries(path: Path, llm=None) -> dict:
+    """The regulatory-list search report the RM obtains while the CIC / RBI feeds are not connected: wilful
+    defaulter (CIC), RBI defaulter list, RBI CFMC fraud registry, suit-filed accounts and NCLT cases."""
+    text = "\n".join(page_texts(path))
+    tables = pdf_tables(path)
+    f = form_fields(text)
+    payload = {"wilful_defaulter": _listed(_f(f, "wilful defaulter", "wilful-defaulter")),
+               "rbi_defaulter_list": _listed(_f(f, "rbi defaulter", "defaulter list")),
+               "fraud_flag": _listed(_f(f, "cfmc", "fraud registry", "fraud")),
+               "search_date": _f(f, "search date", "report date", "date of search", "as of"),
+               "company_name": _f(f, "company name", "borrower name", "entity name", "name")}
+    suits = _f(f, "suit filed", "suits filed", "suit-filed", num=True)
+    if suits is None and _listed(_f(f, "suit filed", "suits filed", "suit-filed")) is False:
+        suits = 0.0
+    if suits is not None:
+        payload["suit_filed_amount_cr"] = float(suits)
+    cases = [{"case": r[0], "forum": r[1], "status": r[2]}
+             for r in table_rows(tables, ("case", "forum", "status"), 3)]
+    nclt = _f(f, "nclt")
+    if cases or _listed(nclt) is not None or nclt is not None:
+        payload["nclt_cases"] = cases
+    if all(payload.get(k) is None for k in ("wilful_defaulter", "rbi_defaulter_list", "fraud_flag")) and llm is not None:
+        got = llm_fields(text, {"wilful_defaulter": "true if the company IS on the wilful-defaulter list, else false",
+                                "rbi_defaulter_list": "true if the company IS on the RBI defaulter list, else false",
+                                "fraud_flag": "true if the company IS reported to the RBI CFMC fraud registry, else false",
+                                "suit_filed_amount_cr": "suit-filed amount in Rs crore (0 if none)"},
+                         llm, "regulatory-list search report")
+        for k in ("wilful_defaulter", "rbi_defaulter_list", "fraud_flag"):
+            if isinstance(got.get(k), bool):
+                payload[k] = got[k]
+            elif got.get(k) is not None:
+                payload[k] = _listed(got[k])
+        if got.get("suit_filed_amount_cr") is not None and "suit_filed_amount_cr" not in payload:
+            payload["suit_filed_amount_cr"] = to_num(str(got["suit_filed_amount_cr"]))
+    found = [k for k in ("wilful_defaulter", "rbi_defaulter_list", "fraud_flag") if payload.get(k) is not None]
+    if not found:
+        # never read a document that states nothing as a clean result
+        raise ValueError("no wilful-defaulter, RBI defaulter or CFMC fraud result found in the document")
+    payload = {k: v for k, v in payload.items() if v is not None}
+    return {"payload": payload, "identity": identity_in(text), "name_found": payload.get("company_name"), "page": 1}
 
 
 READERS = {"mca": read_mca, "kyc": read_kyc, "bureau": read_bureau, "bank_statements": read_bank_statement,
-           "gst": read_gst}
+           "gst": read_gst, "registries": read_registries}
+# sources whose documents are read together: an account per statement, a month per GST return
+COMBINE = {"bank_statements": combine_bank_statements, "gst": combine_gst}
 
 
 def read_source_document(source_id: str, path: Path, llm=None) -> dict:
     """An uploaded document for one source → the source's envelope (as an API would return it)."""
     rtype = {"mca": ("mca", "company_master"), "kyc": ("ckyc", "kyc_record"), "bureau": ("bureau", "commercial_report"),
              "bank_statements": ("account_aggregator", "bank_statement"), "gst": ("gst", "turnover_summary"),
-             "rating": ("rating", "rating_action")}[source_id]
+             "rating": ("rating", "rating_action"), "registries": ("registries", "regulatory_lists")}[source_id]
     r = read_rating(path) if source_id == "rating" else READERS[source_id](path, llm)
     key = r["identity"].get("cin") or r["identity"].get("pan") or path.stem
     env = envelope(rtype[0], rtype[1], key, r["payload"], provenance=_doc(path, r.get("page")))

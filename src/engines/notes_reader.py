@@ -30,7 +30,7 @@ from typing import Optional
 
 log = logging.getLogger(__name__)
 
-VERSION = 7
+VERSION = 8                                     # 8: rule quotes taken around the match (long CARO clauses)
 TOPICS = ["audit_opinion", "ifc_opinion", "emphasis_of_matter", "going_concern", "key_audit_matter", "caro_default",
           "caro_wilful_defaulter", "caro_diversion", "caro_statutory_dues", "caro_fraud", "caro_other",
           "contingent_liabilities", "related_party", "other"]
@@ -140,12 +140,23 @@ def _hit(pages: list[str], idx: list[int], pattern: str) -> Optional[tuple[int, 
     for i in idx:
         ss = _sentences(pages[i])
         for k, s in enumerate(ss):
-            if re.search(pattern, s, re.I):
+            m = re.search(pattern, s, re.I)
+            if m:
                 j = k + 1
                 while len(s) < 90 and j < len(ss):          # a heading ("Emphasis of Matter: a.") needs its text
                     s, j = s + " " + ss[j], j + 1
-                return i, s[:300]
+                return i, _around(s, m.start())
     return None
+
+
+def _around(s: str, at: int, width: int = 300, before: int = 150) -> str:
+    """The quote: up to ``width`` characters of the sentence, around the match. A CARO annexure often has no full
+    stops between clauses, so one "sentence" can run for many clauses; cutting it from the start would lose the
+    match and the "not / no" just before it (that decides whether the finding is clean)."""
+    if len(s) <= width or at < before:
+        return s[:width]
+    start = s.rfind(" ", 0, at - before) + 1                # start on a word
+    return s[start:start + width]
 
 
 _RULES = [

@@ -5,6 +5,8 @@ Every check is rule-based — no LLM involvement.
 """
 
 from datetime import date, timedelta
+from typing import Optional
+
 from src.models.canonical_model import (
     Borrower, FinancialStatement, FacilityRequest, ValidationException,
     RiskSeverity, ValidationStatus, CaseType, BorrowerType,
@@ -76,14 +78,15 @@ def validate_pat_consistency(fs: FinancialStatement) -> list[ValidationException
 
 
 def validate_ebitda_consistency(fs: FinancialStatement) -> list[ValidationException]:
-    """Check: EBITDA ≈ Revenue - Raw Material - Employee Cost - Other Expenses"""
+    """Check: EBITDA ≈ Revenue - Raw Material - Employee Cost - Other Expenses (+ a stated adjustment: an EBITDA a
+    person normalised in the LOS, see financial_overrides.apply_verified_overrides)"""
     results = []
     rev = fs.get("total_income")
     rm = fs.get("raw_material_cost")
     emp = fs.get("employee_cost")
     oth = fs.get("other_expenses")
     ebitda = fs.get("ebitda")
-    expected = rev - rm - emp - oth
+    expected = rev - rm - emp - oth + fs.get("ebitda_adjustment")
     if ebitda != 0 and abs(ebitda - expected) > 0.5:
         results.append(ValidationException(
             exception_code="STRUCT_EBITDA_INCONSISTENT",
@@ -157,25 +160,64 @@ def validate_revenue_vs_gst(fs: FinancialStatement, gst_payload: dict) -> list[V
     return results
 
 
+_NON_FUND = ("BG", "LC", "LC/BG", "BG/LC", "NFB")
+
+
+def _bureau_drawn(payload: dict) -> Optional[float]:
+    """Fund-based amount outstanding in the bureau report (what the audited borrowings should match): the facility
+    rows without guarantees and letters of credit, else the report's own total outstanding; None if it has neither."""
+    rows = payload.get("facilities") or []
+    if rows:
+        return round(sum(float(r.get("outstanding_cr") or 0) for r in rows
+                         if str(r.get("type") or "").strip().upper() not in _NON_FUND), 2)
+    v = payload.get("total_outstanding_cr")
+    return float(v) if v is not None else None
+
+
 def validate_debt_vs_bureau(fs: FinancialStatement, bureau_payload: dict) -> list[ValidationException]:
-    """Cross-source: total debt vs public-record exposure."""
+    """Cross-source: audited borrowings vs what the bureau shows drawn.
+
+    Drawn is compared with drawn: the bureau's sanctioned limits (``total_exposure_cr``) are not debt — a borrower
+    with unused credit lines has limits well above its borrowings, which is normal.
+
+    The direction decides the severity. The bureau showing MORE drawn than the audited accounts is the warning sign
+    (borrowings not in the accounts, or another borrower's facilities): HIGH. Audited debt above the bureau is
+    usually debt a bank bureau does not carry — lease liabilities, bonds / NCDs, commercial paper, ECBs, loans from
+    the group: MEDIUM, a question to confirm the lenders, not a red flag."""
     results = []
-    bureau_exp = bureau_payload.get("payload", {}).get("total_exposure_cr")
-    if bureau_exp and bureau_exp > 0:
-        b_debt = fs.get("total_debt")
-        diff_pct = abs(b_debt - bureau_exp) / max(b_debt, bureau_exp) if max(b_debt, bureau_exp) > 0 else 0
-        if diff_pct > 0.15:  # 15% tolerance — some timing differences expected
-            results.append(ValidationException(
-                exception_code="XSRC_DEBT_BUREAU_MISMATCH",
-                severity=RiskSeverity.HIGH,
-                entity_id=fs.entity_id,
-                description=f"Debt mismatch: audited total debt={b_debt:.2f} Cr "
-                            f"vs public-record exposure={bureau_exp:.2f} Cr (diff={diff_pct:.1%})",
-                expected_value=f"{bureau_exp:.2f} (public records)",
-                observed_value=f"{b_debt:.2f} (audited)",
-                source_doc_ref="Audited Financials vs Public-Record Snapshot",
-                impacted_metric="total_debt",
-            ))
+    p = bureau_payload.get("payload", {}) or {}
+    if (bureau_payload.get("provenance") or {}).get("via") == "demo_file" and not p.get("facilities"):
+        # the demo stand-in for an existing borrower copies its outstanding from the borrower's own data file
+        # (demo_registry.from_record): comparing the accounts with it only measures the demo data, not the borrower
+        return results
+    b_debt = float(fs.get("total_debt") or 0)
+    drawn, limits = _bureau_drawn(p), p.get("total_exposure_cr")
+    not_in_bureau = ("leases, bonds / NCDs, commercial paper, ECBs and group loans are not in bank bureau reports: "
+                     "confirm the lenders")
+
+    def flag(sev, desc: str, expected: str):
+        results.append(ValidationException(
+            exception_code="XSRC_DEBT_BUREAU_MISMATCH", severity=sev, entity_id=fs.entity_id,
+            description=desc, expected_value=expected, observed_value=f"{b_debt:.2f} (audited)",
+            source_doc_ref="Audited Financials vs Credit Bureau Report", impacted_metric="total_debt"))
+
+    if drawn is not None:
+        top = max(b_debt, drawn)
+        diff_pct = abs(b_debt - drawn) / top if top > 0 else 0
+        # 15% tolerance (the audited figure is at the year end, the bureau's is current); under ₹1 Cr is noise
+        if diff_pct > 0.15 and abs(b_debt - drawn) >= 1:
+            if drawn > b_debt:
+                flag(RiskSeverity.HIGH, f"Debt mismatch: the bureau report shows {drawn:.2f} Cr of fund-based "
+                     f"borrowing outstanding, against audited borrowings of {b_debt:.2f} Cr (diff={diff_pct:.1%}): "
+                     "borrowings may be missing from the accounts", f"{drawn:.2f} (bureau outstanding)")
+            else:
+                flag(RiskSeverity.MEDIUM, f"Debt not all in the bureau: audited borrowings={b_debt:.2f} Cr vs "
+                     f"fund-based outstanding in the bureau report={drawn:.2f} Cr (diff={diff_pct:.1%}); "
+                     + not_in_bureau, f"{drawn:.2f} (bureau outstanding)")
+    elif limits and limits > 0 and b_debt > limits * 1.15 and b_debt - limits >= 1:
+        flag(RiskSeverity.MEDIUM, f"Debt not all in the bureau: audited borrowings={b_debt:.2f} Cr exceed every limit "
+             f"in the bureau report (sanctioned {float(limits):.2f} Cr); " + not_in_bureau,
+             f"<= {float(limits):.2f} (bureau sanctioned)")
     return results
 
 
@@ -452,8 +494,11 @@ def validate_extracted_revenue_consistency(entity_id: str, extraction: dict) -> 
         sources["provisional_excel"] = prov_rev
 
     # Exchange filing (from PDF extraction)
+    # only a figure read from the results table's nine-month column: the first number after "Revenue from
+    # operations" in a filing can be a note number, a quarter or a half-year (Infosys Q2 FY2027: note 26, read as a
+    # 9-month revenue of ₹26 Cr, gave a false "100% mismatch")
     exch = extraction.get("exchange", {})
-    nine_m = exch.get("nine_month_revenue") or exch.get("revenue", [None])
+    nine_m = exch.get("nine_month_revenue")
     if isinstance(nine_m, list):
         nine_m = nine_m[0] if nine_m else None
     if nine_m:

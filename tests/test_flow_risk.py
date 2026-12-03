@@ -182,6 +182,10 @@ def test_madras_deviation_register(svc):
         svc.act(cid, cro, "approve", "Recommended with mitigants")
     for d in ratios:
         svc.deviation(cid, cro, d["id"], "propose", "Quarterly DSCR covenant; DSRA of two quarters", "Promoter support")
+    # every high-severity challenge needs a recorded decision before Underwriting can recommend (A6)
+    for a in svc.view(cid, cro)["against"]:
+        if str(a.get("severity") or "").upper() in ("HIGH", "CRITICAL"):
+            svc.respond(cid, cro, a["id"], "justify", "Accepted with the mitigants recorded in the deviation register")
     svc.act(cid, cro, "approve", "Recommended with mitigants")
     v = svc.view(cid, sa)
     blockers = next(a for a in v["actions"] if a["id"] == "approve")["blockers"]
@@ -208,8 +212,10 @@ def test_quality_blocks_on_madras(svc):
     assert pts["hard_rules_failed"]["value"] >= 1 and pts["hard_rules_failed"]["band"]["status"] == "bad"
     assert pts["sustainable_limit_cr"]["value"] is not None and pts["sustainable_limit_cr"]["band"]
     assert pts["ews_flags"]["value"] >= 1 and pts["earnings_quality"]["value"] < 85
-    assert pts["revenue_cr"]["confidence"]["score"] <= 90 and "not cross-checked" in pts["revenue_cr"]["confidence"]["basis"]
-    assert pts["revenue_truth"]["status"] == "unavailable"
+    # the DEMO GST returns on file carry a deliberate gap: GST turnover ~38% below audited revenue (B1)
+    assert pts["revenue_cr"]["confidence"]["score"] <= 90 and "differs from GST" in pts["revenue_cr"]["confidence"]["basis"]
+    rt = svc.cases.get(E)["fact_pack"]["revenue_truth"]
+    assert {c["source"]: c["status"] for c in rt["checks"]} == {"GST returns": "bad", "Bank credits": "good"}
     assert pts["bureau_score"]["value"] == 660            # demo bureau file: indicative from the BB+ rating (round 9)
     assert pts["constitution"]["value"].startswith("Government company (listed)")      # CIN …GOI…
     with pytest.raises(Exception, match="calculated"):

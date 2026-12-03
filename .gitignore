@@ -78,6 +78,10 @@ storage/documents/*/financials/annual_report_fy2026.pdf
 storage/documents/*/exchange/quarterly_results_q2fy2027.pdf
 storage/documents/*/exchange/investor_presentation_q2fy2027.pdf
 
+# test packs: the prospects' real annual reports and rating rationales, downloaded by each pack's prepare.py
+# (test-documents/prospect_pack.py: "not committed"); the demo/ documents and scripts are committed
+test-documents/*/public/
+
 # new-to-bank prospects created while testing (P + name + 4 hex): runtime data, filled from test-documents/
 storage/documents/P????????[0-9A-F][0-9A-F][0-9A-F][0-9A-F]/
 

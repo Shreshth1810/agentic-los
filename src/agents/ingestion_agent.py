@@ -51,6 +51,7 @@ class DataIngestionAgent(BaseAgent):
         emit("Web-crawl enrichment skipped — only verified public records and uploaded documents are used.")
         emit("Social-media screening skipped — only verified data sources are used.")
         external = self._external_data(cd, emit)
+        self._statements_from_documents(entity_id, cd, emit)
         self.diagnostics = {
             "execution_mode": "io+cached" if cached_extraction or dms.get("cache_hit") else "io",
             "documents": dms.get("total_documents", 0), "dms_cache_hit": bool(dms.get("cache_hit")),
@@ -167,6 +168,75 @@ class DataIngestionAgent(BaseAgent):
             from src.engines.etb_analytics_engine import etb_analysis_to_dict, run_etb_analytics
             etb_store[entity_id] = etb_analysis_to_dict(run_etb_analytics(ext["etb_conduct"], entity_id))
         cd["etb_analysis_data"] = etb_store.get(entity_id)
+
+    @staticmethod
+    def _statements_from_documents(entity_id, cd, emit) -> None:
+        """GST returns and bank statements on file, read with the prospects' readers when no feed gave the figures:
+        the GST aggregate turnover fills gst_data, and the statements' credits are kept as ``statement_credits``
+        (all the borrower's banks — not our own account's conduct) for the revenue cross-check."""
+        folder = DOCUMENTS_ROOT / entity_id
+        if not folder.is_dir():
+            return
+        from src.flow.acquire import readers
+        unread: list[str] = []
+
+        def read_all(sub, reader, combine):
+            """Every file in code; then the AI model, if configured, for the ones code could not read."""
+            got = {}
+            for f in sorted((folder / sub).glob("*.pdf")):
+                try:
+                    got[f] = reader(f, None)["payload"]
+                except Exception:
+                    log.warning("Reading %s/%s failed", sub, f.name, exc_info=True)
+                    unread.append(f"{sub}/{f.name}")
+            left = set(combine(list(got.values())).get("unread") or []) if got else set()
+            llm = DataIngestionAgent._reader_llm() if left else None
+            for f in [f for f in got if f.name in left and llm]:
+                try:
+                    got[f] = reader(f, llm)["payload"]
+                except Exception:
+                    log.warning("AI reading of %s/%s failed", sub, f.name, exc_info=True)
+            return combine(list(got.values())) if got else {}
+
+        ext = dict(cd.get("external_data") or {})
+        gst = (ext.get("gst_data") or {}).get("payload") or {}
+        if not readers.gst_complete(gst) and (folder / "gst").is_dir():
+            pl = read_all("gst", readers.read_gst, readers.combine_gst)
+            if readers.gst_complete(pl):
+                ext["gst_data"] = {"payload": {**gst, **pl},
+                                   "provenance": {"via": "document", "document": ", ".join(
+                                       f"gst/{d}" for d in pl.get("documents") or [])}}
+                cd["external_data"] = ext
+                emit(f"GST turnover read from {len(pl.get('documents') or [])} document(s).")
+            elif pl:
+                part = pl.get("turnover_part_year_months") or {}
+                unread += [f"gst/{d}" for d in pl.get("unread") or [] if d] or \
+                          [f"GST returns cover {n} of 12 months of FY{k[2:]}" for k, n in part.items()]
+        if not cd.get("statement_credits") and any((folder / "banking").glob("*.pdf")):
+            pl = read_all("banking", readers.read_bank_statement, readers.combine_bank_statements)
+            m = pl.get("months") or []
+            unread += [f"banking/{d}" for d in pl.get("unread") or [] if d]
+            if len(m) >= 3 and pl.get("total_credits_cr"):
+                cd["statement_credits"] = {"credits_cr": pl["total_credits_cr"], "months": len(m),
+                                           "period": f"{m[0]['month']} – {m[-1]['month']}",
+                                           "document": ", ".join(f"banking/{d}" for d in pl.get("documents") or [])}
+                emit(f"Bank credits read from {pl.get('accounts', 1)} account(s) ({len(m)} months).")
+            elif m:
+                unread.append(f"bank statements cover only {len(m)} month(s)")
+        if unread:
+            cd["statements_unread"] = sorted(set(unread))
+            emit("Not read for the revenue check: " + "; ".join(cd["statements_unread"]) + ".")
+
+    @staticmethod
+    def _reader_llm():
+        """The AI model for documents in a layout the readers do not know, or None (mock, or not configured)."""
+        try:
+            from src.core.config_manager import config
+            from src.core.llm_provider import create_llm_provider
+            llm = create_llm_provider(config.get_active_llm_provider())
+            return None if getattr(llm, "name", "") == "mock" else llm
+        except Exception:
+            return None
 
     @staticmethod
     def _external_data(cd, emit) -> dict:
